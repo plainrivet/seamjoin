@@ -9,10 +9,13 @@ FROM core.deals d
 LEFT JOIN core.managers m ON m.manager_id = d.manager_id
 WHERE d.is_open;
 
--- The latest finished reconciliation per object, ok or not: data as of, and whether it found a
--- loss. A sync that fails before reconciling writes no row: the previous one stays, while raw may
--- already hold newer rows than its as_of.
+-- Per object: the latest sync's outcome, and data as of the latest sync that finished its check
+-- (as_of NULL until one has). A sync that failed before its check (error set) marks the answer
+-- not ok: raw may already hold newer rows than as_of, or a part of a load.
 CREATE VIEW business.freshness AS
-SELECT DISTINCT ON (source, object) source, object, as_of, finished_at, ok, lost
-FROM meta.sync_runs
-ORDER BY source, object, id DESC;
+SELECT DISTINCT ON (r.source, r.object) r.source, r.object,
+       (SELECT max(c.as_of) FROM meta.sync_runs c
+        WHERE (c.source, c.object) = (r.source, r.object) AND c.error IS NULL) AS as_of,
+       r.finished_at, r.ok, r.lost, r.refused_empty_source, r.error
+FROM meta.sync_runs r
+ORDER BY r.source, r.object, r.id DESC;

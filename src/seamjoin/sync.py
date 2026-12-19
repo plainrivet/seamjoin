@@ -14,7 +14,8 @@ import psycopg2  # type: ignore[import-untyped]  # no stubs: not downloading typ
 from seamjoin import layers
 from seamjoin.config import Config, load
 from seamjoin.connectors.hubspot import HubSpot, reconcile, resources
-from seamjoin.meta import Run
+from seamjoin.connectors.hubspot.reconcile import OBJECTS
+from seamjoin.meta import Run, record
 
 # HubSpot says new and changed records may take "a few moments" to reach search; the upper
 # bound stays this far behind this machine's clock (an estimate). A record that reaches search
@@ -35,16 +36,37 @@ def run(config: Config, *, now_ms: int | None = None, hub: HubSpot | None = None
         dataset_name="raw",
         **options,
     )
-    # A load interrupted earlier (kill, crash) leaves a package that dlt would load INSTEAD of
-    # extracting anything new; load it first, then extract.
-    if pipeline.has_pending_data:
-        pipeline.run()
-    pipeline.run(resources(hub, upper_ms))
-    conn: Any = psycopg2.connect(config.db_url)
     try:
-        runs = reconcile(hub, conn, upper_ms)
-        layers.build(conn)
-        return runs
+        # A load interrupted earlier (kill, crash) leaves a package that dlt would load INSTEAD
+        # of extracting anything new; load it first, then extract.
+        if pipeline.has_pending_data:
+            pipeline.run()
+        pipeline.run(resources(hub, upper_ms))
+        conn: Any = psycopg2.connect(config.db_url)
+        try:
+            runs = reconcile(hub, conn, upper_ms)
+            layers.build(conn)
+            return runs
+        finally:
+            conn.close()
+    except Exception as e:
+        _record_failure(config, upper_ms, type(e).__name__)
+        raise
+
+
+def _record_failure(config: Config, upper_ms: int, error: str) -> None:
+    """raw may already hold rows newer than the last check: say so in meta, so the answers warn.
+    Best effort: when the database itself is down, there is nowhere to write."""
+    try:
+        conn: Any = psycopg2.connect(config.db_url, connect_timeout=5)
+    except psycopg2.Error:
+        return
+    try:
+        for obj in OBJECTS:
+            record(conn, Run("hubspot", obj, upper_ms, 0, 0, 0, (), error=error))
+        conn.commit()
+    except psycopg2.Error:
+        conn.rollback()
     finally:
         conn.close()
 

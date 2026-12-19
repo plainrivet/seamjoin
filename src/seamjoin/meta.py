@@ -1,4 +1,5 @@
-"""Service schema `meta`: one row per object per sync, written by reconciliation."""
+"""Service schema `meta`: one row per object per sync, written by reconciliation, or by the sync
+when it failed before reconciling (`error` set). Its schema only gains columns."""
 
 from dataclasses import dataclass
 from typing import Any
@@ -18,6 +19,7 @@ CREATE TABLE IF NOT EXISTS meta.sync_runs (
     refused_empty_source boolean NOT NULL,
     ok           boolean     NOT NULL
 );
+ALTER TABLE meta.sync_runs ADD COLUMN IF NOT EXISTS error text;  -- failed before reconciling
 """
 
 
@@ -31,10 +33,11 @@ class Run:
     deleted: int
     lost_ids: tuple[str, ...]
     refused_empty_source: bool = False
+    error: str | None = None  # the exception's class name when the sync failed before this check
 
     @property
     def ok(self) -> bool:
-        return not self.lost_ids and not self.refused_empty_source
+        return not self.lost_ids and not self.refused_empty_source and self.error is None
 
 
 def ensure_schema(cur: Any, schema: str) -> None:
@@ -51,11 +54,11 @@ def record(conn: Any, run: Run) -> None:
         cur.execute(DDL)
         cur.execute(
             "INSERT INTO meta.sync_runs (source, object, as_of, source_count, raw_count, deleted,"
-            " lost, lost_ids, refused_empty_source, ok) VALUES (%s, %s, to_timestamp(%s / 1000.0),"
-            " %s, %s, %s, %s, %s, %s, %s)",
+            " lost, lost_ids, refused_empty_source, ok, error) VALUES (%s, %s,"
+            " to_timestamp(%s / 1000.0), %s, %s, %s, %s, %s, %s, %s, %s)",
             (
                 run.source, run.object, run.as_of_ms, run.source_count, run.raw_count,
                 run.deleted, len(run.lost_ids), list(run.lost_ids[:20]),
-                run.refused_empty_source, run.ok,
+                run.refused_empty_source, run.ok, run.error,
             ),
         )  # fmt: skip

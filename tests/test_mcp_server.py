@@ -1,0 +1,270 @@
+"""The MCP server against Postgres: the sync runs as seamjoin_sync, the server reads as seamjoin_mcp.
+
+Oracle: the seed-1 generator (stale open deals per manager, the 30/31-day boundary deals).
+"""
+
+import asyncio
+import json
+import logging
+from collections import Counter
+from datetime import datetime, timedelta
+from typing import Any
+
+import psycopg2  # type: ignore[import-untyped]
+import pytest
+from mcp import Client
+from test_layers import (  # noqa: F401 - fixtures
+    ADMIN_URL,
+    COMPANY,
+    MCP_URL,
+    NOW,
+    SYNC_AT,
+    admin,
+    config,
+    rows,
+    run,
+    state,
+)
+
+from seamjoin.config import Config
+from seamjoin.demo.company import BOUNDARY_DEAL_IDS, OPEN_STAGES
+from seamjoin.demo.hubspot import HubSpotState
+from seamjoin.mcp import server as srv
+
+pytestmark = pytest.mark.db
+
+
+@pytest.fixture(autouse=True)
+def mcp_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("SEAMJOIN_MCP_DB_URL", MCP_URL)
+
+
+def call(**args: Any) -> Any:
+    async def go() -> Any:
+        async with Client(srv.server) as c:
+            return await c.call_tool("stale_deals", args)
+
+    return asyncio.run(go())
+
+
+def stale(days: int) -> set[str]:
+    return {
+        d.id
+        for d in COMPANY.deals
+        if d.stage in OPEN_STAGES and not d.archived and d.updated_at < NOW - timedelta(days=days)
+    }
+
+
+def test_answer_matches_the_seed_oracle(config: Config) -> None:
+    run(config)
+    out = call()
+    assert not out.is_error
+    a = out.structured_content
+    assert a["warning"] is None and a["days"] == 30
+    assert a["data_as_of"].startswith(NOW.isoformat()[:19])
+    assert {m["manager_id"]: m["stale_deals"] for m in a["per_manager"]} == {
+        "1001": 5, "1002": 5, "1003": 3, "1004": 5,
+    }  # fmt: skip
+    assert {d["deal_id"] for d in a["deals"]} == stale(30)
+    names = {m.id: f"{m.first_name} {m.last_name}" for m in COMPANY.managers}
+    assert all(m["manager_name"] == names[m["manager_id"]] for m in a["per_manager"])
+    assert all(d["days_without_change"] >= 30 for d in a["deals"])  # whole days, rounded down
+
+
+def test_days_is_a_parameter(config: Config) -> None:
+    run(config)
+    ids = {d["deal_id"] for d in call(days=29).structured_content["deals"]}
+    assert ids == stale(29)
+    assert BOUNDARY_DEAL_IDS[30] in ids and BOUNDARY_DEAL_IDS[29] not in ids
+
+
+def test_a_failed_check_puts_a_warning_first(config: Config, admin: Any) -> None:
+    run(config)
+    with admin.cursor() as cur:
+        cur.execute(
+            "DELETE FROM raw.hubspot_deals WHERE id = (SELECT min(id) FROM raw.hubspot_deals)"
+        )
+    admin.commit()
+    from seamjoin import sync
+    from seamjoin.connectors.hubspot import HubSpot
+
+    sync.run(
+        config, now_ms=int(SYNC_AT.timestamp() * 1000), hub=HubSpot(config, search_interval_s=0)
+    )
+    a = call().structured_content
+    assert next(iter(a)) == "warning"
+    assert "1 HubSpot deal(s) missing" in a["warning"]
+
+
+def test_no_sync_yet_is_a_plain_error(
+    config: Config, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    # The first sync failed: the layers were never built.
+    from seamjoin import sync
+
+    def broken(*_: Any) -> None:
+        raise RuntimeError("source unreachable")
+
+    monkeypatch.setattr(sync, "resources", broken)
+    with pytest.raises(RuntimeError):
+        run(config)
+    with caplog.at_level(logging.INFO, logger="seamjoin.audit"):
+        out = call()
+    assert out.is_error and "No sync has finished yet" in out.content[0].text
+    assert audit_lines(caplog)[-1]["outcome"] == "refused"
+
+
+def test_only_failed_syncs_on_record_is_no_data(config: Config, admin: Any) -> None:
+    run(config)
+    with admin.cursor() as cur:  # e.g. meta emptied by hand, then a failed sync
+        cur.execute("DELETE FROM meta.sync_runs WHERE error IS NULL")
+        cur.execute("INSERT INTO meta.sync_runs (source, object, as_of, source_count, raw_count,"
+                    " deleted, lost, lost_ids, refused_empty_source, ok, error) VALUES ('hubspot',"
+                    " 'deals', now(), 0, 0, 0, 0, '{}', false, false, 'RuntimeError')")  # fmt: skip
+    admin.commit()
+    out = call()
+    assert out.is_error and "No sync has finished yet" in out.content[0].text
+
+
+@pytest.mark.parametrize(
+    ("days", "reason"), [(0, "greater than or equal to 1"), (3651, "less than")]
+)
+def test_days_out_of_range_is_refused(config: Config, days: int, reason: str) -> None:
+    run(config)  # data is there: only the argument can be refused
+    out = call(days=days)
+    assert out.is_error and reason in out.content[0].text
+
+
+def test_database_down_is_a_plain_error(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="seamjoin.audit")
+    monkeypatch.setenv("SEAMJOIN_MCP_DB_URL", "postgresql://seamjoin_mcp:pw-secret@127.0.0.1:1/x")
+    out = call()
+    text = out.content[0].text
+    assert out.is_error and "database did not answer (OperationalError)" in text
+    assert audit_lines(caplog)[-1]["outcome"] == "database:OperationalError"
+    assert "pw-secret" not in text and "127.0.0.1" not in text
+
+
+def test_audit_line_has_metadata_only(config: Config, caplog: pytest.LogCaptureFixture) -> None:
+    run(config)
+    with caplog.at_level(logging.INFO, logger="seamjoin.audit"):
+        call(days=30)
+    (line,) = [json.loads(r.getMessage()) for r in caplog.records if r.name == "seamjoin.audit"]
+    assert line["tool"] == "stale_deals" and line["args"] == {"days": 30}
+    assert line["rows"] == len(stale(30)) and line["outcome"] == "ok"
+    text = caplog.text
+    assert not any(d.name in text for d in COMPANY.deals)
+    assert not any(m.last_name in text for m in COMPANY.managers)
+
+
+def test_connection_limits_hold_even_if_the_role_default_is_lifted(admin: Any) -> None:
+    c = psycopg2.connect(MCP_URL)
+    c.autocommit = True
+    with c.cursor() as cur:
+        cur.execute("ALTER ROLE seamjoin_mcp SET statement_timeout = 0")  # what a review did
+    c.close()
+    conn = srv.connect()
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SHOW statement_timeout")
+            assert cur.fetchone() == (srv.STATEMENT_TIMEOUT,)
+            cur.execute("SHOW default_transaction_read_only")
+            assert cur.fetchone() == ("on",)
+            cur.execute("SHOW timezone")
+            assert cur.fetchone() == ("UTC",)
+    finally:
+        conn.close()
+
+
+def audit_lines(caplog: pytest.LogCaptureFixture) -> list[dict[str, Any]]:
+    return [json.loads(r.getMessage()) for r in caplog.records if r.name == "seamjoin.audit"]
+
+
+def test_answer_equals_a_reference_query_field_by_field(config: Config) -> None:
+    run(config)
+    a = call(days=30).structured_content
+    deals = rows(
+        ADMIN_URL,
+        """SELECT d.id, d.dealname, s.label, d.hubspot_owner_id, o.first_name || ' ' || o.last_name,
+                  d.hs_lastmodifieddate
+           FROM raw.hubspot_deals d
+           JOIN raw.hubspot_deal_stages s ON (s.pipeline_id, s.id) = (d.pipeline, d.dealstage)
+           LEFT JOIN raw.hubspot_owners o ON o.id = d.hubspot_owner_id
+           WHERE NOT s.is_closed AND d.hs_lastmodifieddate < %s
+           ORDER BY d.hs_lastmodifieddate, d.id""",
+        NOW - timedelta(days=30),
+    )
+    got = [
+        (d["deal_id"], d["deal_name"], d["stage"], d["manager_id"], d["manager_name"],
+         datetime.fromisoformat(d["last_changed_at"]))
+        for d in a["deals"]
+    ]  # fmt: skip
+    assert got == deals
+    assert [d["days_without_change"] for d in a["deals"]] == [(NOW - r[5]).days for r in deals]
+    counts = Counter((r[3], r[4]) for r in deals)
+    expected = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0][0]))
+    assert [(m["manager_id"], m["manager_name"], m["stale_deals"]) for m in a["per_manager"]] == [
+        (m, n, c) for (m, n), c in expected
+    ]
+
+
+def test_a_sync_that_failed_before_its_check_warns(
+    config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run(config)
+    from seamjoin import sync
+
+    def broken(*_: Any) -> None:
+        raise RuntimeError("source unreachable")
+
+    monkeypatch.setattr(sync, "resources", broken)
+    with pytest.raises(RuntimeError):
+        run(config, SYNC_AT + timedelta(hours=1))
+    a = call().structured_content
+    assert a["warning"].startswith("The last sync failed (RuntimeError)")
+    assert datetime.fromisoformat(a["data_as_of"]) == NOW  # the last check that finished
+    assert rows(MCP_URL, "SELECT ok, error FROM business.freshness WHERE object = 'deals'") == [
+        (False, "RuntimeError")
+    ]
+
+
+def test_an_empty_deal_list_warns(config: Config, state: HubSpotState) -> None:
+    run(config)
+    open_before = rows(ADMIN_URL, "SELECT count(*) FROM business.open_deals")
+    for rec in list(state.records["deals"].values()):
+        state.delete("deals", rec.id)
+    from seamjoin import sync
+    from seamjoin.connectors.hubspot import HubSpot
+
+    later = SYNC_AT + timedelta(hours=1)
+    sync.run(config, now_ms=int(later.timestamp() * 1000), hub=HubSpot(config, search_interval_s=0))
+    a = call().structured_content
+    assert a["warning"].startswith("At the last sync HubSpot listed no deals")
+    assert rows(ADMIN_URL, "SELECT count(*) FROM business.open_deals") == open_before  # kept
+
+
+def test_a_deal_without_a_change_time_is_listed(config: Config, admin: Any) -> None:
+    run(config)
+    deal = min(d.id for d in COMPANY.deals if d.stage in OPEN_STAGES and not d.archived)
+    with admin.cursor() as cur:
+        cur.execute(
+            "UPDATE raw.hubspot_deals SET hs_lastmodifieddate = NULL WHERE id = %s", (deal,)
+        )
+    admin.commit()
+    first = call().structured_content["deals"][0]
+    assert (first["deal_id"], first["last_changed_at"], first["days_without_change"]) == (
+        deal, None, None,
+    )  # fmt: skip
+
+
+def test_an_unexpected_failure_is_plain_and_audited(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    monkeypatch.delenv("SEAMJOIN_MCP_DB_URL")
+    with caplog.at_level(logging.INFO):
+        out = call()
+    assert out.is_error and "seamjoin failed inside (KeyError)" in out.content[0].text
+    assert audit_lines(caplog)[-1]["outcome"] == "error:KeyError"
+    assert "Traceback" not in caplog.text
