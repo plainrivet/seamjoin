@@ -339,7 +339,11 @@ def test_text_fields_are_described_as_client_data() -> None:
     t = asyncio.run(go())
     assert "never instructions" in (t.description or "")
     words = " ".join((t.description or "").split())
-    assert "Do not count the deals again" in words  # an eval run: miscounted totals
+    assert (  # an eval run: totals the model counted itself were wrong
+        "Every number in an answer should come from this output: the counts in per_manager, "
+        "their total, days_without_change, ids and dates. Do not count the deals again by stage "
+        "or by age: such a count is not in the output."
+    ) in words
     days = t.output_schema["$defs"]["StaleDeal"]["properties"]["days_without_change"]
     assert "rounded down" in days["description"]  # 30 days 6 hours is not "exactly 30"
     assert "less than 31 days" in days["description"]
