@@ -17,6 +17,7 @@ dev = [
     "ruff",
     "mypy",
     "truststore>=0.10.5",
+    "anthropic>=2.23",
 ]
 
 [build-system]
