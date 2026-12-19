@@ -145,6 +145,9 @@ class HubSpotState:
                 "dealname": d.name, "dealstage": d.stage, "pipeline": "default",
                 "hubspot_owner_id": d.manager_id, "closedate": None, "amount": None,
             })  # fmt: skip
+            if d.archived:
+                state.records["deals"][d.id].archived = True
+                state.records["deals"][d.id].archived_at = d.updated_at
         for m in company.managers:
             user_id = 5_000_000 + int(m.id)
             state.owners.append({

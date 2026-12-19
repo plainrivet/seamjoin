@@ -31,6 +31,10 @@ BOUNDARY_MANAGER_ID = "1001"
 BOUNDARY_DEAL_IDS = {29: "9000029", 30: "9000030", 31: "9000031"}
 CLOSED_BOUNDARY_DEAL_ID = "9000090"
 CLOSED_BOUNDARY_DAYS = 90
+# An open deal, 45 days without change, that the manager archived (deleted) in the CRM: the
+# stale-deals answer must not count it. Added after the notes so the rest of the data stays put.
+ARCHIVED_DEAL_ID = "9000045"
+ARCHIVED_DEAL_DAYS = 45
 
 _FIRST_NAMES = (
     "Andriy", "Bohdan", "Dmytro", "Hryhoriy", "Ihor", "Mykola", "Oleksiy", "Petro", "Taras",
@@ -92,6 +96,7 @@ class Deal:
     contact_id: str
     created_at: datetime
     updated_at: datetime
+    archived: bool = False
 
 
 @dataclass(frozen=True)
@@ -126,7 +131,7 @@ def _before(rng: random.Random, upper: datetime, max_seconds: int) -> datetime:
 
 
 CONTACTS = 60  # including the canary contact
-RANDOM_DEALS = 36  # plus the four boundary deals
+RANDOM_DEALS = 36  # plus four boundary deals and one archived deal
 NOTES = 40
 
 
@@ -211,6 +216,14 @@ def generate(seed: int, now: datetime) -> Company:
         span = int((deal.updated_at - deal.created_at).total_seconds())
         at = deal.created_at + timedelta(seconds=rng.randrange(max(span, 1)))
         ns.append(Note(str(nid), body, deal.id, at))
+
+    updated = now - timedelta(days=ARCHIVED_DEAL_DAYS)
+    ds.append(
+        Deal(
+            ARCHIVED_DEAL_ID, "Boiler replacement", "estimate", BOUNDARY_MANAGER_ID, cs[0].id,
+            updated - timedelta(days=10), updated, archived=True,
+        )
+    )  # fmt: skip
 
     return Company(tuple(managers), tuple(cs), tuple(ds), tuple(ns))
 

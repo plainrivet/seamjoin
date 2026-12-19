@@ -7,12 +7,19 @@ from typing import Any
 
 import pytest
 
-from seamjoin.demo.company import BOUNDARY_DEAL_IDS, CLOSED_STAGES, STAGES, generate
+from seamjoin.demo.company import (
+    ARCHIVED_DEAL_ID,
+    BOUNDARY_DEAL_IDS,
+    CLOSED_STAGES,
+    STAGES,
+    generate,
+)
 from seamjoin.demo.hubspot import API_VERSION, HubSpotState, serve
 
 NOW = datetime(2026, 12, 19, 8, 0, 0, tzinfo=UTC)
 TOKEN = "test-token"
 COMPANY = generate(1, NOW)
+ACTIVE_DEALS = [d for d in COMPANY.deals if not d.archived]
 
 # Key sets below are the shapes observed on a live test account on 2026-12-19.
 ITEM_KEYS = {"id", "properties", "createdAt", "updatedAt", "archived", "url"}
@@ -198,7 +205,7 @@ def test_filter_groups_are_ored_and_filters_anded(hub: Hub) -> None:
     done = {"propertyName": "dealstage", "operator": "EQ", "value": "done"}
     by_id = {"propertyName": "hs_object_id", "operator": "EQ", "value": BOUNDARY_DEAL_IDS[29]}
     got = hub.ids("deals", {"filterGroups": [{"filters": [done]}, {"filters": [by_id]}]})
-    expected = {d.id for d in COMPANY.deals if d.stage == "done"} | {BOUNDARY_DEAL_IDS[29]}
+    expected = {d.id for d in ACTIVE_DEALS if d.stage == "done"} | {BOUNDARY_DEAL_IDS[29]}
     assert set(got) == expected and len(got) == len(expected)
     both = hub.ids("deals", {"filterGroups": [{"filters": [done, by_id]}]})
     assert both == []  # the 29-day deal is open, so AND finds nothing
@@ -220,12 +227,12 @@ def test_descending_sort_and_id_tie_break(hub: Hub) -> None:
     sort = {"propertyName": "hs_lastmodifieddate", "direction": "DESCENDING"}
     got = hub.ids("deals", {"sorts": [sort]})
     expected = [
-        d.id for d in sorted(COMPANY.deals, key=lambda d: (-d.updated_at.timestamp(), int(d.id)))
+        d.id for d in sorted(ACTIVE_DEALS, key=lambda d: (-d.updated_at.timestamp(), int(d.id)))
     ]
     assert got == expected
     asc = hub.ids("deals", {"sorts": [{**sort, "direction": "ASCENDING"}]})
     assert asc[0] == expected[-1]
-    assert hub.ids("deals", {}) == sorted((d.id for d in COMPANY.deals), key=int)
+    assert hub.ids("deals", {}) == sorted((d.id for d in ACTIVE_DEALS), key=int)
 
 
 def test_two_sorts_rejected(hub: Hub) -> None:
@@ -287,7 +294,7 @@ def test_list_shape_and_paging(hub: Hub) -> None:
         _, _, page = hub.call("GET", f"{path}?limit=5&after={after}")
         seen += [r["id"] for r in page["results"]]
         after = page.get("paging", {}).get("next", {}).get("after")
-    assert seen == sorted((d.id for d in COMPANY.deals), key=int)
+    assert seen == sorted((d.id for d in ACTIVE_DEALS), key=int)
 
 
 def test_update_bumps_lastmodified_and_reorders_search(hub: Hub) -> None:
@@ -471,3 +478,9 @@ def test_failed_request_runs_no_hook_and_names_policy(hub: Hub) -> None:
     assert status == 429 and calls == []
     assert "daily" in body["message"] and body["requestId"]
     assert hub.search("deals", {})[0] == 200 and calls == [1]
+
+
+def test_archived_demo_deal_only_in_archived_list(hub: Hub) -> None:
+    assert ARCHIVED_DEAL_ID not in hub.ids("deals", {})
+    _, _, listed = hub.call("GET", f"/crm/objects/{API_VERSION}/deals?archived=true")
+    assert [d["id"] for d in listed["results"]] == [ARCHIVED_DEAL_ID]

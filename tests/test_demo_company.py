@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from seamjoin.demo.company import (
+    ARCHIVED_DEAL_ID,
     BOUNDARY_DEAL_IDS,
     BOUNDARY_MANAGER_ID,
     CANARY_INJECTION,
@@ -118,7 +119,7 @@ def test_times_and_stages(company: Company) -> None:
 
 def test_contacts_and_phones(company: Company) -> None:
     assert len(company.contacts) == CONTACTS
-    assert len(company.deals) == RANDOM_DEALS + 4
+    assert len(company.deals) == RANDOM_DEALS + 5
     assert len(company.notes) == NOTES
     assert sum(1 for c in company.contacts if c.phone is None and c.email) >= 5
     assert sum(1 for c in company.contacts if c.email is None and c.phone) >= 5
@@ -159,13 +160,21 @@ def test_stale_deals_expected_answer_for_the_snapshot() -> None:
     # Oracle for the stale-deals view: open deals changed MORE than 30 days before now, per
     # manager. The 31-day boundary deal counts, the 30-day one does not.
     deals = generate(1, NOW).deals
-    stale = [d for d in deals if d.stage in OPEN_STAGES and d.updated_at < NOW - timedelta(days=30)]
+    stale = [
+        d
+        for d in deals
+        if d.stage in OPEN_STAGES and not d.archived and d.updated_at < NOW - timedelta(days=30)
+    ]
     per_manager = {
         m: sum(1 for d in stale if d.manager_id == m) for m in sorted({d.manager_id for d in stale})
     }
     assert per_manager == {"1001": 5, "1002": 5, "1003": 3, "1004": 5}
     ids = {d.id for d in stale}
     assert BOUNDARY_DEAL_IDS[31] in ids and BOUNDARY_DEAL_IDS[30] not in ids
+    assert ARCHIVED_DEAL_ID not in ids  # archived in the CRM: deleted, never counted
+    archived = [d for d in deals if d.archived]
+    assert [d.id for d in archived] == [ARCHIVED_DEAL_ID] and archived[0].stage in OPEN_STAGES
+    assert archived[0].updated_at < NOW - timedelta(days=30)  # stale: would count if not archived
 
 
 def test_independent_of_hash_seed() -> None:
