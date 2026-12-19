@@ -1,7 +1,7 @@
 """Configuration. `load` takes the environment as an argument; it does not read os.environ."""
 
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 REQUIRED = ("SEAMJOIN_DB_URL", "SEAMJOIN_HUBSPOT_TOKEN")
 HUBSPOT_API = "https://api.hubapi.com"
@@ -13,8 +13,10 @@ class ConfigError(Exception):
 
 @dataclass(frozen=True)
 class Config:
-    db_url: str
-    hubspot_token: str
+    # Both carry a secret (the database password, the token): left out of repr, so printing or
+    # logging a Config does not show them.
+    db_url: str = field(repr=False)
+    hubspot_token: str = field(repr=False)
     hubspot_base_url: str = HUBSPOT_API
     # Where dlt keeps its working files; None means dlt's default (~/.dlt/pipelines).
     pipelines_dir: str | None = None

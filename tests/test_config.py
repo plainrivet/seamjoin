@@ -1,6 +1,6 @@
 import pytest
 
-from seamjoin.config import HUBSPOT_API, ConfigError, load
+from seamjoin.config import HUBSPOT_API, Config, ConfigError, load
 
 BASE = {"SEAMJOIN_DB_URL": " postgresql://x/y ", "SEAMJOIN_HUBSPOT_TOKEN": " t "}
 
@@ -30,3 +30,8 @@ def test_missing_setting_is_named(name: str, value: str | None) -> None:
         env[name] = value
     with pytest.raises(ConfigError, match=rf"^missing setting: {name}$"):
         load(env)
+
+
+def test_repr_hides_the_secrets() -> None:
+    c = Config("postgresql://u:db-secret@h/d", "pat-secret")
+    assert "secret" not in repr(c)

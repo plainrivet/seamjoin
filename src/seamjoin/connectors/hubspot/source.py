@@ -8,7 +8,11 @@ from dlt.sources import DltResource
 
 from seamjoin.connectors.hubspot.api import LAST_MODIFIED, HubSpot
 
-TIMESTAMP: Any = {"data_type": "timestamp"}
+
+def timestamp() -> Any:
+    # A new dict per call: one module-level dict shared by the contacts and deals resources gave
+    # contacts a phantom column hs_lastmodifieddate (measured; dlt writes into the hint).
+    return {"data_type": "timestamp"}
 
 
 def resources(hub: HubSpot, upper_ms: int) -> list[DltResource]:
@@ -21,7 +25,7 @@ def resources(hub: HubSpot, upper_ms: int) -> list[DltResource]:
             name=f"hubspot_{object_type}",
             primary_key="id",
             write_disposition="merge",
-            columns={"createdate": TIMESTAMP, prop: TIMESTAMP},
+            columns={"createdate": timestamp(), prop: timestamp()},
         )
         def read() -> Iterator[dict[str, Any]]:
             state = dlt.current.resource_state()

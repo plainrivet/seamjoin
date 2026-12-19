@@ -22,6 +22,7 @@ import pytest
 from seamjoin import sync
 from seamjoin.config import Config
 from seamjoin.connectors.hubspot import HubSpot, reconcile
+from seamjoin.connectors.hubspot.api import PROPERTIES
 from seamjoin.demo.company import ARCHIVED_DEAL_ID, generate
 from seamjoin.demo.hubspot import HubSpotState, serve
 from seamjoin.meta import Run
@@ -399,3 +400,16 @@ def test_walk_by_id_survives_shifts_on_every_pass(config: Config, state: HubSpot
     state.on_request(shift)
     ids = {r["id"] for r in client(config, page=10).changed("contacts", 0, SYNC_MS)}
     assert {str(5_000_000 + i) for i in range(11, 30)} <= ids
+
+
+def test_raw_columns_are_exactly_the_requested_properties(conn: Any, config: Config) -> None:
+    run(config)
+    for obj in ("contacts", "deals"):
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT column_name FROM information_schema.columns WHERE table_schema = 'raw'"
+                " AND table_name = %s AND column_name NOT LIKE '\\_dlt%%'",
+                (f"hubspot_{obj}",),
+            )
+            got = {r[0] for r in cur.fetchall()}
+        assert got == {"id", *PROPERTIES[obj]}, obj

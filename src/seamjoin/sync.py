@@ -42,6 +42,7 @@ def run(config: Config, *, now_ms: int | None = None, hub: HubSpot | None = None
         if pipeline.has_pending_data:
             pipeline.run()
         pipeline.run(resources(hub, upper_ms))
+        _delete_loaded_files(pipeline)
         conn: Any = psycopg2.connect(config.db_url)
         try:
             runs = reconcile(hub, conn, upper_ms)
@@ -52,6 +53,15 @@ def run(config: Config, *, now_ms: int | None = None, hub: HubSpot | None = None
     except Exception as e:
         _record_failure(config, upper_ms, type(e).__name__)
         raise
+
+
+def _delete_loaded_files(pipeline: Any) -> None:
+    """dlt keeps a compressed copy of every loaded package in its working folder (~/.dlt/pipelines
+    by default) and never removes it: personal data would outlive its deletion from HubSpot and
+    from raw. Once a load is in Postgres, its files go. A failed package stays:
+    dlt needs it to finish the load."""
+    for load_id in pipeline.list_completed_load_packages():
+        pipeline._get_load_storage().delete_loaded_package(load_id)
 
 
 def _record_failure(config: Config, upper_ms: int, error: str) -> None:

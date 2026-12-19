@@ -265,6 +265,7 @@ def test_an_unexpected_failure_is_plain_and_audited(
     monkeypatch.delenv("SEAMJOIN_MCP_DB_URL")
     with caplog.at_level(logging.INFO):
         out = call()
-    assert out.is_error and "seamjoin failed inside (KeyError)" in out.content[0].text
+    assert out.is_error
+    assert out.content[0].text.endswith("seamjoin failed inside (KeyError); see its log.")
     assert audit_lines(caplog)[-1]["outcome"] == "error:KeyError"
     assert "Traceback" not in caplog.text

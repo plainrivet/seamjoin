@@ -172,6 +172,10 @@ DENIED = [
     "DELETE FROM business.open_deals",
     "CREATE VIEW business.x AS SELECT 1",
     "SET ROLE seamjoin_sync",
+    # read-only mode off: the rights still refuse the write
+    "SET default_transaction_read_only = off; DELETE FROM business.open_deals",
+    "SET default_transaction_read_only = off; INSERT INTO meta.sync_runs (source) VALUES ('x')",
+    "SET default_transaction_read_only = off; UPDATE raw.hubspot_deals SET dealname = 'x'",
 ]
 
 
