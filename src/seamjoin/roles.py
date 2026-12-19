@@ -1,0 +1,71 @@
+"""Database roles, run once by the database owner: python -m seamjoin.roles
+
+- seamjoin_sync: owns the schemas raw, raw_staging (dlt's merge staging), meta, core, business;
+  writes raw and meta, rebuilds core and business.
+- seamjoin_mcp: of seamjoin's data, reads rows of business only. The business views run with
+  their owner's rights (Postgres default), so they read core and raw for it. Not a member of
+  any role, so no SET ROLE; statement_timeout as a role default.
+
+Access is checked by Postgres alone: seamjoin has no access checks in Python.
+What seamjoin_mcp can still do, as any role (measured in a review; the MCP server runs only its
+own fixed queries, so these need the role's password, not a crafted question): change its own
+password and its own settings, statement_timeout included; create temp tables and large objects;
+take advisory locks; see table names and row-count statistics in pg_catalog. Revoking PUBLIC's
+rights would change every other role in the client's database.
+"""
+
+import os
+import sys
+from typing import Any
+
+import psycopg2  # type: ignore[import-untyped]
+from psycopg2 import sql
+
+SYNC, MCP = "seamjoin_sync", "seamjoin_mcp"
+SCHEMAS = ("raw", "raw_staging", "meta", "core", "business")
+MCP_STATEMENT_TIMEOUT = "5s"  # an estimate: the query on the demo data runs in milliseconds
+
+
+def setup(admin: Any, sync_password: str, mcp_password: str) -> None:
+    with admin.cursor() as cur:
+        for role, password in ((SYNC, sync_password), (MCP, mcp_password)):
+            cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,))
+            verb = "ALTER" if cur.fetchone() else "CREATE"
+            cur.execute(
+                sql.SQL(
+                    verb + " ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE PASSWORD {}"
+                ).format(sql.Identifier(role), sql.Literal(password))
+            )
+        for schema in SCHEMAS:
+            cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
+            cur.execute(
+                sql.SQL("ALTER SCHEMA {} OWNER TO {}").format(
+                    sql.Identifier(schema), sql.Identifier(SYNC)
+                )
+            )
+        cur.execute(sql.SQL("GRANT USAGE ON SCHEMA business TO {}").format(sql.Identifier(MCP)))
+        cur.execute(
+            sql.SQL(
+                "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA business GRANT SELECT ON TABLES TO {}"
+            ).format(sql.Identifier(SYNC), sql.Identifier(MCP))
+        )
+        cur.execute(
+            sql.SQL("ALTER ROLE {} SET statement_timeout = {}").format(
+                sql.Identifier(MCP), sql.Literal(MCP_STATEMENT_TIMEOUT)
+            )
+        )
+    admin.commit()
+
+
+def main() -> int:
+    admin = psycopg2.connect(os.environ["SEAMJOIN_ADMIN_DB_URL"])
+    try:
+        setup(admin, os.environ["SEAMJOIN_SYNC_PASSWORD"], os.environ["SEAMJOIN_MCP_PASSWORD"])
+    finally:
+        admin.close()
+    print(f"roles {SYNC} and {MCP} ready")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

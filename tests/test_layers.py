@@ -1,0 +1,304 @@
+"""The core and business layers and the database roles, against a real Postgres.
+
+The sync runs as seamjoin_sync and the checks read as seamjoin_mcp, both created by
+`seamjoin.roles.setup` here. Oracles: the seed-1 generator (stale deals per manager, open deal ids)
+and a reference query written directly on raw.
+"""
+
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import psycopg2  # type: ignore[import-untyped]
+import pytest
+from psycopg2 import errors
+
+from seamjoin import layers, sync
+from seamjoin.config import Config
+from seamjoin.connectors.hubspot import HubSpot
+from seamjoin.demo.company import OPEN_STAGES, generate
+from seamjoin.demo.hubspot import HubSpotState, serve
+from seamjoin.roles import MCP, SYNC, setup
+
+pytestmark = pytest.mark.db
+
+ADMIN_URL = "postgresql://seamjoin:seamjoin_local@127.0.0.1:56432/seamjoin"
+SYNC_PW, MCP_PW = "sync-test-only", "mcp-test-only"
+SYNC_URL = f"postgresql://{SYNC}:{SYNC_PW}@127.0.0.1:56432/seamjoin"
+MCP_URL = f"postgresql://{MCP}:{MCP_PW}@127.0.0.1:56432/seamjoin"
+TOKEN = "test-token"
+NOW = datetime(2026, 12, 1, tzinfo=UTC)
+COMPANY = generate(1, NOW)
+SYNC_AT = NOW + timedelta(milliseconds=sync.SEARCH_LAG_MS)  # as_of == NOW
+
+
+def ms(at: datetime) -> int:
+    return int(at.timestamp() * 1000)
+
+
+@pytest.fixture
+def admin() -> Iterator[Any]:
+    try:
+        c = psycopg2.connect(ADMIN_URL, connect_timeout=3)
+    except psycopg2.OperationalError:
+        pytest.skip("no Postgres: run `docker compose up -d`")
+    with c.cursor() as cur:
+        for schema in ("business", "core", "raw", "raw_staging", "meta"):
+            cur.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
+        for role in (MCP, SYNC):
+            cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,))
+            if cur.fetchone():
+                cur.execute(f"DROP OWNED BY {role}; DROP ROLE {role}")
+    c.commit()
+    setup(c, SYNC_PW, MCP_PW)
+    yield c
+    c.close()
+
+
+@pytest.fixture
+def state() -> HubSpotState:
+    return HubSpotState.from_company(COMPANY, NOW)
+
+
+@pytest.fixture
+def config(admin: Any, state: HubSpotState, tmp_path: Path) -> Iterator[Config]:
+    with serve(state, TOKEN) as base:
+        yield Config(SYNC_URL, TOKEN, base, str(tmp_path / "dlt"))
+
+
+def run(config: Config, at: datetime = SYNC_AT) -> None:
+    hub = HubSpot(config, search_interval_s=0, backoff_factor=0.01)
+    assert all(r.ok for r in sync.run(config, now_ms=ms(at), hub=hub))
+
+
+def rows(url: str, query: str, *args: Any) -> list[tuple[Any, ...]]:
+    c = psycopg2.connect(url)
+    try:
+        with c.cursor() as cur:
+            cur.execute(query, args)
+            return list(cur.fetchall())
+    finally:
+        c.close()
+
+
+def test_business_equals_a_reference_query_on_raw(config: Config) -> None:
+    # The reference agrees with the view on seed data only (every stage known, every deal owned);
+    # unknown stages and deals without an owner have their own tests below. The independent
+    # oracle is the generator: the set of open, not archived deal ids.
+    run(config)
+    business = rows(MCP_URL, "SELECT * FROM business.open_deals ORDER BY deal_id")
+    reference = rows(
+        ADMIN_URL,
+        """SELECT d.id, d.dealname, s.label, d.hubspot_owner_id,
+                  o.first_name || ' ' || o.last_name, d.hs_lastmodifieddate
+           FROM raw.hubspot_deals d
+           JOIN raw.hubspot_deal_stages s ON (s.pipeline_id, s.id) = (d.pipeline, d.dealstage)
+           LEFT JOIN raw.hubspot_owners o ON o.id = d.hubspot_owner_id
+           WHERE NOT s.is_closed ORDER BY d.id""",
+    )
+    assert business == reference
+    expected = {d.id for d in COMPANY.deals if d.stage in OPEN_STAGES and not d.archived}
+    assert {r[0] for r in business} == expected
+
+
+def test_stale_deals_per_manager_matches_the_seed_oracle(config: Config) -> None:
+    run(config)
+    stale = rows(
+        MCP_URL,
+        """SELECT manager_id, count(*) FROM business.open_deals
+           WHERE last_changed_at < (SELECT as_of FROM business.freshness WHERE object = 'deals')
+                                   - interval '30 days'
+           GROUP BY manager_id ORDER BY manager_id""",
+    )
+    assert dict(stale) == {"1001": 5, "1002": 5, "1003": 3, "1004": 5}  # test_demo_company oracle
+
+
+def test_deleted_in_source_leaves_core_and_business(config: Config, state: HubSpotState) -> None:
+    run(config)
+    deal = min(d.id for d in COMPANY.deals if d.stage in OPEN_STAGES and not d.archived)
+    contact = min(state.records["contacts"])
+    state.set_now(SYNC_AT)
+    state.archive("deals", deal)
+    state.delete("contacts", contact)
+    run(config, SYNC_AT + timedelta(hours=1))
+    assert not rows(ADMIN_URL, "SELECT 1 FROM core.deals WHERE deal_id = %s", deal)
+    assert not rows(ADMIN_URL, "SELECT 1 FROM core.people WHERE person_id = %s", contact)
+    assert not rows(MCP_URL, "SELECT 1 FROM business.open_deals WHERE deal_id = %s", deal)
+
+
+def test_freshness_is_the_latest_run(config: Config) -> None:
+    run(config)
+    later = SYNC_AT + timedelta(hours=1)
+    run(config, later)
+    as_of = later - timedelta(milliseconds=sync.SEARCH_LAG_MS)
+    assert rows(MCP_URL, "SELECT source, object, as_of, ok, lost FROM business.freshness") == [
+        ("hubspot", "contacts", as_of, True, 0),
+        ("hubspot", "deals", as_of, True, 0),
+    ]
+
+
+def test_freshness_shows_a_failed_reconciliation(config: Config, admin: Any) -> None:
+    run(config)
+    with admin.cursor() as cur:
+        cur.execute(
+            "DELETE FROM raw.hubspot_deals WHERE id = (SELECT min(id) FROM raw.hubspot_deals)"
+        )
+    admin.commit()
+    hub = HubSpot(config, search_interval_s=0, backoff_factor=0.01)
+    sync.run(config, now_ms=ms(SYNC_AT), hub=hub)  # nothing changed: the gap stays
+    assert rows(MCP_URL, "SELECT object, ok, lost FROM business.freshness") == [
+        ("contacts", True, 0),
+        ("deals", False, 1),
+    ]
+
+
+def test_a_stage_hubspot_no_longer_lists_counts_as_open(config: Config, admin: Any) -> None:
+    run(config)
+    deal = min(d.id for d in COMPANY.deals if d.stage == "done")
+    with admin.cursor() as cur:
+        cur.execute("UPDATE raw.hubspot_deals SET dealstage = 'gone' WHERE id = %s", (deal,))
+    admin.commit()
+    assert rows(
+        MCP_URL, "SELECT stage_label FROM business.open_deals WHERE deal_id = %s", deal
+    ) == [(None,)]
+
+
+DENIED = [
+    "SELECT 1 FROM core.deals",
+    "SELECT 1 FROM core.people",
+    "SELECT 1 FROM raw.hubspot_contacts",
+    "SELECT 1 FROM meta.sync_runs",
+    "DELETE FROM business.open_deals",
+    "CREATE VIEW business.x AS SELECT 1",
+    "SET ROLE seamjoin_sync",
+]
+
+
+@pytest.mark.parametrize("statement", DENIED)
+def test_mcp_role_cannot(config: Config, statement: str) -> None:
+    run(config)
+    run(config, SYNC_AT + timedelta(hours=1))  # views rebuilt: grants must survive
+    with pytest.raises((errors.InsufficientPrivilege, errors.ObjectNotInPrerequisiteState)):
+        rows(MCP_URL, statement)
+
+
+def test_mcp_role_reads_business_with_a_time_limit(config: Config) -> None:
+    run(config)
+    run(config, SYNC_AT + timedelta(hours=1))
+    assert rows(MCP_URL, "SELECT count(*) FROM business.open_deals")[0][0] > 0
+    assert rows(MCP_URL, "SELECT count(*) FROM business.freshness") == [(2,)]
+    assert rows(MCP_URL, "SHOW statement_timeout") == [("5s",)]
+    with pytest.raises(errors.QueryCanceled):
+        rows(MCP_URL, "SELECT pg_sleep(6)")
+
+
+def test_stage_ids_are_matched_within_their_pipeline(config: Config, admin: Any) -> None:
+    run(config)
+    before = rows(MCP_URL, "SELECT deal_id FROM business.open_deals ORDER BY deal_id")
+    with admin.cursor() as cur:  # another pipeline reusing a closed stage id, open there
+        cur.execute(
+            "INSERT INTO raw.hubspot_deal_stages (pipeline_id, id, label, display_order, is_closed,"
+            " _dlt_load_id, _dlt_id) VALUES ('other', 'done', 'Done', 0, false, 'x', 'x')"
+        )
+    admin.commit()
+    assert rows(MCP_URL, "SELECT deal_id FROM business.open_deals ORDER BY deal_id") == before
+
+
+def test_an_open_deal_without_a_manager_stays(config: Config, admin: Any) -> None:
+    run(config)
+    deal = min(d.id for d in COMPANY.deals if d.stage in OPEN_STAGES and not d.archived)
+    with admin.cursor() as cur:
+        cur.execute("UPDATE raw.hubspot_deals SET hubspot_owner_id = NULL WHERE id = %s", (deal,))
+    admin.commit()
+    got = rows(
+        MCP_URL, "SELECT manager_id, manager_name FROM business.open_deals WHERE deal_id = %s", deal
+    )
+    assert got == [(None, None)]
+
+
+def test_roles_have_no_admin_rights(admin: Any) -> None:
+    got = rows(
+        ADMIN_URL,
+        "SELECT rolname, rolsuper, rolcreatedb, rolcreaterole, rolbypassrls FROM pg_roles"
+        " WHERE rolname IN (%s, %s) ORDER BY rolname",
+        MCP,
+        SYNC,
+    )
+    assert got == [(MCP, False, False, False, False), (SYNC, False, False, False, False)]
+    assert not rows(
+        ADMIN_URL,
+        "SELECT 1 FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member"
+        " WHERE r.rolname IN (%s, %s)",
+        MCP,
+        SYNC,
+    )
+
+
+def test_setup_takes_over_a_schema_made_earlier(admin: Any) -> None:
+    with admin.cursor() as cur:
+        cur.execute(
+            "DROP SCHEMA core; CREATE SCHEMA core"
+        )  # owned by the admin, as after a manual attempt
+    admin.commit()
+    setup(admin, SYNC_PW, MCP_PW)
+    assert rows(
+        ADMIN_URL, "SELECT nspowner::regrole::text FROM pg_namespace WHERE nspname = 'core'"
+    ) == [(SYNC,)]
+
+
+def test_setup_strips_rights_from_a_role_made_earlier(admin: Any) -> None:
+    with admin.cursor() as cur:
+        cur.execute(f"ALTER ROLE {SYNC} CREATEDB CREATEROLE")
+    admin.commit()
+    setup(admin, SYNC_PW, MCP_PW)
+    got = rows(
+        ADMIN_URL, "SELECT rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = %s", SYNC
+    )
+    assert got == [(False, False)]
+
+
+def open_reader() -> Any:
+    reader = psycopg2.connect(MCP_URL)  # reads, then leaves its transaction open
+    with reader.cursor() as cur:
+        cur.execute("SELECT count(*) FROM business.open_deals")
+    return reader
+
+
+def test_unchanged_layers_do_not_wait_for_an_open_reader(config: Config) -> None:
+    run(config)
+    reader, c = open_reader(), psycopg2.connect(SYNC_URL)
+    try:
+        with c.cursor() as cur:
+            cur.execute("SET lock_timeout = '1s'")
+        assert layers.build(c) is False
+    finally:
+        c.close()
+        reader.close()
+
+
+def test_a_failed_rebuild_keeps_the_old_views(config: Config) -> None:
+    run(config)
+    before = rows(MCP_URL, "SELECT count(*) FROM business.open_deals")
+    broken = {**layers.sql_texts(), "business": "CREATE VIEW business.x AS SELECT nope;"}
+    c = psycopg2.connect(SYNC_URL)
+    try:
+        with pytest.raises(errors.UndefinedColumn):
+            layers.build(c, broken)
+    finally:
+        c.close()
+    assert rows(MCP_URL, "SELECT count(*) FROM business.open_deals") == before
+
+
+def test_a_rebuild_waits_for_readers_only_so_long(config: Config, monkeypatch: Any) -> None:
+    run(config)
+    monkeypatch.setattr(layers, "LOCK_TIMEOUT", "1s")
+    changed = {**layers.sql_texts()}
+    changed["business"] += "\n-- a new version\n"
+    reader, c = open_reader(), psycopg2.connect(SYNC_URL)
+    try:
+        with pytest.raises(errors.LockNotAvailable):
+            layers.build(c, changed)
+    finally:
+        c.close()
+        reader.close()

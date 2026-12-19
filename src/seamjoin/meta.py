@@ -4,7 +4,6 @@ from dataclasses import dataclass
 from typing import Any
 
 DDL = """
-CREATE SCHEMA IF NOT EXISTS meta;
 CREATE TABLE IF NOT EXISTS meta.sync_runs (
     id           bigserial PRIMARY KEY,
     source       text        NOT NULL,
@@ -38,8 +37,17 @@ class Run:
         return not self.lost_ids and not self.refused_empty_source
 
 
+def ensure_schema(cur: Any, schema: str) -> None:
+    """CREATE SCHEMA only when missing: Postgres asks for the CREATE right on the database even
+    when IF NOT EXISTS finds the schema, and seamjoin_sync owns its schemas without that right."""
+    cur.execute("SELECT 1 FROM pg_namespace WHERE nspname = %s", (schema,))
+    if not cur.fetchone():
+        cur.execute(f"CREATE SCHEMA {schema}")
+
+
 def record(conn: Any, run: Run) -> None:
     with conn.cursor() as cur:
+        ensure_schema(cur, "meta")
         cur.execute(DDL)
         cur.execute(
             "INSERT INTO meta.sync_runs (source, object, as_of, source_count, raw_count, deleted,"

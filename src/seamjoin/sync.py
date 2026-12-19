@@ -1,4 +1,7 @@
-"""One sync: load changes into `raw` with dlt, then reconcile ids. Run: python -m seamjoin.sync"""
+"""One sync: load changes into `raw` with dlt, reconcile ids, rebuild `core` and `business`.
+
+Run: python -m seamjoin.sync
+"""
 
 import os
 import sys
@@ -8,6 +11,7 @@ from typing import Any
 import dlt
 import psycopg2  # type: ignore[import-untyped]  # no stubs: not downloading types-psycopg2
 
+from seamjoin import layers
 from seamjoin.config import Config, load
 from seamjoin.connectors.hubspot import HubSpot, reconcile, resources
 from seamjoin.meta import Run
@@ -38,7 +42,9 @@ def run(config: Config, *, now_ms: int | None = None, hub: HubSpot | None = None
     pipeline.run(resources(hub, upper_ms))
     conn: Any = psycopg2.connect(config.db_url)
     try:
-        return reconcile(hub, conn, upper_ms)
+        runs = reconcile(hub, conn, upper_ms)
+        layers.build(conn)
+        return runs
     finally:
         conn.close()
 
