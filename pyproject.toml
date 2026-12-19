@@ -35,4 +35,7 @@ files = ["src"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-m 'not live'"
-markers = ["live: calls live HubSpot with a token; run with `pytest -m live tests/contract`"]
+markers = [
+    "live: calls live HubSpot with a token; run with `pytest -m live tests/contract`",
+    "db: needs Postgres from `docker compose up -d`; skipped without it",
+]

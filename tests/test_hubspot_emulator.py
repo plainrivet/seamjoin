@@ -484,3 +484,40 @@ def test_archived_demo_deal_only_in_archived_list(hub: Hub) -> None:
     assert ARCHIVED_DEAL_ID not in hub.ids("deals", {})
     _, _, listed = hub.call("GET", f"/crm/objects/{API_VERSION}/deals?archived=true")
     assert [d["id"] for d in listed["results"]] == [ARCHIVED_DEAL_ID]
+
+
+def test_list_limit_is_100_as_measured(hub: Hub) -> None:
+    assert hub.call("GET", f"/crm/objects/{API_VERSION}/contacts?limit=100")[0] == 200
+    status, _, body = hub.call("GET", f"/crm/objects/{API_VERSION}/contacts?limit=101")
+    assert status == 400 and body["category"] == "VALIDATION_ERROR"
+    assert body["message"] == "You can only request at most 100 objects in one request."
+    assert hub.call("GET", f"/crm/owners/{API_VERSION}?limit=101")[0] == 400
+
+
+def test_hard_delete_removes_everywhere(hub: Hub) -> None:
+    deal = ACTIVE_DEALS[0].id
+    hub.state.delete("deals", deal)
+    assert deal not in hub.ids("deals", {})
+    for archived in ("false", "true"):
+        _, _, listed = hub.call(
+            "GET", f"/crm/objects/{API_VERSION}/deals?limit=100&archived={archived}"
+        )
+        assert deal not in {d["id"] for d in listed["results"]}
+
+
+def test_added_contacts_spread_and_end_at_now() -> None:
+    state = HubSpotState(NOW)
+    state.add_contacts(3, timedelta(seconds=1))
+    recs = [state.records["contacts"][str(5_000_000 + i)] for i in range(3)]
+    assert [r.updated for r in recs] == [NOW - timedelta(seconds=2 - i) for i in range(3)]
+
+
+def test_object_id_filters_and_sorts_as_a_number() -> None:
+    state = HubSpotState(NOW)
+    state.add_contacts(2, start=9)  # ids "9" and "10": as text "10" < "9"
+    with serve(state, TOKEN) as base:
+        hub = Hub(state, base)
+        flt = {"propertyName": "hs_object_id", "operator": "GT", "value": "9"}
+        assert hub.ids("contacts", {"filterGroups": [{"filters": [flt]}]}) == ["10"]
+        sort = {"propertyName": "hs_object_id", "direction": "DESCENDING"}
+        assert hub.ids("contacts", {"sorts": [sort]}) == ["10", "9"]

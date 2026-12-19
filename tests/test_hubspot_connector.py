@@ -1,0 +1,401 @@
+"""Failure tests for the HubSpot connector against the emulator and a real Postgres.
+
+Oracle: reconciliation (a separate function) compares the full id set in the emulator with
+`raw`; every test ends with zero lost ids and zero duplicates. Needs Postgres from
+`docker compose up -d` (or SEAMJOIN_TEST_DB_URL); without it the tests are skipped.
+"""
+
+import os
+import signal
+import subprocess
+import sys
+import threading
+import time
+from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import psycopg2  # type: ignore[import-untyped]
+import pytest
+
+from seamjoin import sync
+from seamjoin.config import Config
+from seamjoin.connectors.hubspot import HubSpot, reconcile
+from seamjoin.demo.company import ARCHIVED_DEAL_ID, generate
+from seamjoin.demo.hubspot import HubSpotState, serve
+from seamjoin.meta import Run
+
+pytestmark = pytest.mark.db
+
+DB_URL = os.environ.get(
+    "SEAMJOIN_TEST_DB_URL", "postgresql://seamjoin:seamjoin_local@127.0.0.1:56432/seamjoin"
+)
+TOKEN = "test-token"
+COMPANY = generate(1, datetime(2026, 12, 1, tzinfo=UTC))
+SYNC_AT = datetime(2026, 12, 2, tzinfo=UTC)
+SYNC_MS = int(SYNC_AT.timestamp() * 1000)
+ANCHOR = SYNC_AT - timedelta(days=1)
+
+
+def _connect() -> Any:
+    try:
+        return psycopg2.connect(DB_URL, connect_timeout=3)
+    except psycopg2.OperationalError:
+        pytest.skip("no Postgres: run `docker compose up -d`")
+
+
+@pytest.fixture
+def conn() -> Iterator[Any]:
+    c = _connect()
+    with c.cursor() as cur:
+        cur.execute("DROP SCHEMA IF EXISTS raw CASCADE; DROP SCHEMA IF EXISTS meta CASCADE")
+    c.commit()
+    yield c
+    c.close()
+
+
+@pytest.fixture
+def state() -> HubSpotState:
+    return HubSpotState.from_company(COMPANY, ANCHOR)
+
+
+@pytest.fixture
+def config(state: HubSpotState, tmp_path: Path) -> Iterator[Config]:
+    with serve(state, TOKEN) as base:
+        yield Config(
+            db_url=DB_URL,
+            hubspot_token=TOKEN,
+            hubspot_base_url=base,
+            pipelines_dir=str(tmp_path / "dlt"),
+        )
+
+
+def client(config: Config, page: int = 200) -> HubSpot:
+    return HubSpot(config, search_page=page, search_interval_s=0, backoff_factor=0.01)
+
+
+def run(config: Config, page: int = 200, at_ms: int = SYNC_MS) -> list[Run]:
+    return sync.run(config, now_ms=at_ms, hub=client(config, page))
+
+
+def raw_ids(conn: Any, obj: str) -> list[str]:
+    with conn.cursor() as cur:
+        cur.execute(f"SELECT id FROM raw.hubspot_{obj}")
+        return [r[0] for r in cur.fetchall()]
+
+
+def source_ids(state: HubSpotState, obj: str) -> set[str]:
+    return {i for i, r in state.records[obj].items() if not r.archived}
+
+
+def assert_in_step(conn: Any, state: HubSpotState, runs: list[Run]) -> None:
+    assert [(r.object, r.ok, r.lost_ids) for r in runs] == [
+        ("contacts", True, ()),
+        ("deals", True, ()),
+    ]
+    for obj in ("contacts", "deals"):
+        ids = raw_ids(conn, obj)
+        assert len(ids) == len(set(ids)), f"duplicates in raw.hubspot_{obj}"
+        assert set(ids) == source_ids(state, obj)
+
+
+def test_first_sync_copies_everything(conn: Any, state: HubSpotState, config: Config) -> None:
+    runs = run(config)
+    assert_in_step(conn, state, runs)
+    assert ARCHIVED_DEAL_ID not in raw_ids(conn, "deals")
+    with conn.cursor() as cur:
+        cur.execute("SELECT id, first_name, last_name, email FROM raw.hubspot_owners ORDER BY id")
+        assert cur.fetchall() == [
+            (m.id, m.first_name, m.last_name, m.email) for m in COMPANY.managers
+        ]
+        cur.execute("SELECT id FROM raw.hubspot_deal_stages WHERE is_closed ORDER BY id")
+        assert [r[0] for r in cur.fetchall()] == ["declined", "done"]
+        cur.execute("SELECT ok, as_of FROM meta.sync_runs ORDER BY id")
+        rows = cur.fetchall()
+    assert [r[0] for r in rows] == [True, True]
+    assert rows[0][1] == SYNC_AT - timedelta(minutes=5)  # the search-lag margin
+
+
+def test_second_sync_reads_only_changes(conn: Any, state: HubSpotState, config: Config) -> None:
+    run(config)
+    deal = next(iter(source_ids(state, "deals")))
+    state.set_now(SYNC_AT)  # the change happens after the first sync's upper bound
+    state.update("deals", deal, dealname="Renamed")
+    runs = run(config, at_ms=SYNC_MS + 3_600_000)
+    assert_in_step(conn, state, runs)
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT id, dealname FROM raw.hubspot_deals WHERE _dlt_load_id = "
+            "(SELECT max(load_id) FROM raw._dlt_loads)"
+        )
+        assert cur.fetchall() == [(deal, "Renamed")]
+        cur.execute(
+            "SELECT count(*) FROM raw.hubspot_contacts WHERE _dlt_load_id = "
+            "(SELECT max(load_id) FROM raw._dlt_loads)"
+        )
+        assert cur.fetchone()[0] == 0
+
+
+def test_change_during_read_loses_nothing(conn: Any, state: HubSpotState, config: Config) -> None:
+    order = sorted(state.records["contacts"].values(), key=lambda r: (r.updated, int(r.id)))
+    first, later = order[0].id, order[30].id
+    calls = 0
+
+    def change() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 2:  # after the first page of contacts was served
+            state.set_now(SYNC_AT)
+            state.update("contacts", first, lastname="Moved")
+            state.update("contacts", later, lastname="Moved")
+
+    state.on_request(change)
+    runs = run(config, page=5)
+    # `later` changed after the upper bound before it was read: it belongs to the next sync,
+    # and reconciliation does not count it as lost. Nothing else is missing.
+    assert all(r.ok for r in runs)
+    assert set(raw_ids(conn, "contacts")) == source_ids(state, "contacts") - {later}
+    runs = run(config, page=5, at_ms=SYNC_MS + 3_600_000)
+    assert_in_step(conn, state, runs)
+    with conn.cursor() as cur:
+        cur.execute("SELECT id FROM raw.hubspot_contacts WHERE lastname = 'Moved' ORDER BY id")
+        assert [r[0] for r in cur.fetchall()] == sorted([first, later])
+
+
+@pytest.mark.parametrize("retry_after", [None, 0, 1])
+def test_429_is_retried(
+    conn: Any, state: HubSpotState, config: Config, retry_after: int | None
+) -> None:
+    state.fail_next(3, retry_after=retry_after)
+    started = time.monotonic()
+    assert_in_step(conn, state, run(config))
+    if retry_after:  # three waits of Retry-After seconds, not the test's tiny backoff
+        assert time.monotonic() - started >= 3 * retry_after
+
+
+def test_25000_records(conn: Any, state: HubSpotState, config: Config) -> None:
+    state.add_contacts(25_000, timedelta(seconds=1))
+    assert_in_step(conn, state, run(config))
+    assert len(raw_ids(conn, "contacts")) == len(COMPANY.contacts) + 25_000
+
+
+def test_page_of_equal_timestamps(conn: Any, state: HubSpotState, config: Config) -> None:
+    state.add_contacts(30)  # 30 contacts share one millisecond; pages hold 10
+    assert_in_step(conn, state, run(config, page=10))
+
+
+def test_equal_timestamps_past_the_search_cap(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    state.add_contacts(10_050)  # more than 10,000 share one millisecond: walked by id
+    assert_in_step(conn, state, run(config))
+
+
+def test_page_of_equal_timestamps_then_the_next_millisecond(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    state.add_contacts(30)
+    state.set_now(ANCHOR + timedelta(milliseconds=1))
+    state.add_contacts(3, start=6_000_000)  # one millisecond later than the full pages
+    assert_in_step(conn, state, run(config, page=10))
+
+
+def test_archived_and_deleted_leave_raw(conn: Any, state: HubSpotState, config: Config) -> None:
+    run(config)
+    deals = sorted(source_ids(state, "deals"))
+    contact = min(source_ids(state, "contacts"))
+    state.archive("deals", deals[0])
+    state.delete("deals", deals[1])
+    state.archive("contacts", contact)
+    runs = run(config, at_ms=SYNC_MS + 3_600_000)
+    assert_in_step(conn, state, runs)
+    assert [(r.object, r.deleted) for r in runs] == [("contacts", 1), ("deals", 2)]
+    assert [r.raw_count for r in runs] == [len(source_ids(state, o)) for o in ("contacts", "deals")]
+
+
+def test_missing_field_stops_the_sync_naming_it(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    # Caught on the first changed record that lacks the field: a sync with no changes reads
+    # no records and keeps the copy it has.
+    state.drop_property("deals", "dealstage")
+    with pytest.raises(Exception) as caught:
+        run(config)
+    assert "property dealstage missing" in chain(caught.value)
+
+
+def test_reconcile_reports_absent_and_stale_records(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    run(config)
+    absent, stale = sorted(source_ids(state, "deals"))[:2]
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM raw.hubspot_deals WHERE id = %s", (absent,))
+        cur.execute(  # raw holds an older version: a change the read missed
+            "UPDATE raw.hubspot_deals SET hs_lastmodifieddate = hs_lastmodifieddate"
+            " - interval '1 millisecond' WHERE id = %s",
+            (stale,),
+        )
+    conn.commit()
+    runs = reconcile(client(config), conn, SYNC_MS)
+    assert [(r.object, r.lost_ids) for r in runs] == [
+        ("contacts", ()),
+        ("deals", tuple(sorted([absent, stale]))),
+    ]
+    assert not runs[1].ok
+    with conn.cursor() as cur:
+        cur.execute("SELECT object, lost, lost_ids, ok FROM meta.sync_runs ORDER BY id DESC")
+        assert cur.fetchone() == ("deals", 2, sorted([absent, stale]), False)
+
+
+def test_empty_source_list_deletes_nothing(conn: Any, state: HubSpotState, config: Config) -> None:
+    run(config)
+    for rec in list(state.records["deals"].values()):
+        state.delete("deals", rec.id)
+    runs = reconcile(client(config), conn, SYNC_MS)
+    assert (runs[1].deleted, runs[1].refused_empty_source, runs[1].ok) == (0, True, False)
+    assert len(raw_ids(conn, "deals")) == len(
+        source_ids(HubSpotState.from_company(COMPANY, ANCHOR), "deals")
+    )
+
+
+def test_record_exactly_at_the_upper_bound(conn: Any, state: HubSpotState, config: Config) -> None:
+    state.set_now(SYNC_AT - timedelta(minutes=5))  # == this sync's upper bound
+    state.add_contacts(1)
+    runs = run(config)
+    assert all(r.ok for r in runs)  # not read (< bound) and not counted lost (< bound)
+    assert "5000000" not in raw_ids(conn, "contacts")
+    assert_in_step(conn, state, run(config, at_ms=SYNC_MS + 3_600_000))
+
+
+def test_interrupted_load_is_finished_before_new_changes(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    import dlt
+
+    from seamjoin.connectors.hubspot import resources
+
+    pipeline = dlt.pipeline(  # a crash after extract and normalize, before load
+        pipeline_name="seamjoin_hubspot",
+        destination=dlt.destinations.postgres(credentials=DB_URL),
+        dataset_name="raw",
+        pipelines_dir=config.pipelines_dir,
+    )
+    pipeline.extract(resources(client(config), SYNC_MS - 300_000))
+    pipeline.normalize()
+    deal = min(source_ids(state, "deals"))
+    state.set_now(SYNC_AT)
+    state.update("deals", deal, dealname="Renamed")
+    runs = run(config, at_ms=SYNC_MS + 3_600_000)
+    assert_in_step(conn, state, runs)
+    with conn.cursor() as cur:
+        cur.execute("SELECT dealname FROM raw.hubspot_deals WHERE id = %s", (deal,))
+        assert cur.fetchone() == ("Renamed",)
+
+
+def test_change_after_upper_bound_is_not_a_loss(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    state.set_now(SYNC_AT)  # newer than the upper bound: belongs to the next sync
+    state.add_contacts(1)
+    runs = run(config)
+    assert all(r.ok for r in runs)
+    assert "5000000" not in raw_ids(conn, "contacts")
+
+
+def test_kill_9_mid_sync_then_rerun(conn: Any, state: HubSpotState, config: Config) -> None:
+    state.add_contacts(2_000, timedelta(seconds=1))
+    env = {
+        **os.environ,
+        "SEAMJOIN_DB_URL": DB_URL,
+        "SEAMJOIN_HUBSPOT_TOKEN": TOKEN,
+        "SEAMJOIN_HUBSPOT_BASE_URL": config.hubspot_base_url,
+        "SEAMJOIN_PIPELINES_DIR": str(config.pipelines_dir),
+    }
+    child = subprocess.Popen(
+        [sys.executable, "-m", "seamjoin.sync"],
+        env=env,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    calls, killed = 0, threading.Event()
+
+    def kill() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 5 and not killed.is_set():  # mid-way through the contact pages
+            os.kill(child.pid, signal.SIGKILL)
+            killed.set()
+
+    state.on_request(kill)
+    child.wait(timeout=120)
+    assert killed.is_set() and child.returncode == -signal.SIGKILL
+    assert_in_step(conn, state, sync.run(config, hub=client(config)))
+
+
+def chain(exc: BaseException | None) -> str:
+    parts = []
+    while exc is not None:
+        parts.append(str(exc))
+        exc = exc.__cause__ or exc.__context__
+    return " | ".join(parts)
+
+
+def test_searches_are_paced_to_five_per_second(state: HubSpotState, config: Config) -> None:
+    hub = HubSpot(config, search_interval_s=0.2)
+    started = time.monotonic()
+    for _ in range(3):
+        list(hub.changed("deals", 0, SYNC_MS))
+    assert time.monotonic() - started >= 0.4  # three searches: two pauses
+
+
+def test_reader_yields_each_record_once(state: HubSpotState, config: Config) -> None:
+    state.add_contacts(30)  # one millisecond, three pages: the walk re-reads its boundary
+    ids = [r["id"] for r in client(config, page=10).changed("contacts", 0, SYNC_MS)]
+    assert len(ids) == len(set(ids)) == len(state.records["contacts"])
+
+
+def test_equal_timestamp_walk_repeats_after_a_shift(config: Config, state: HubSpotState) -> None:
+    for rec in list(state.records["contacts"].values()):
+        state.delete("contacts", rec.id)
+    state.add_contacts(30)  # only these: the first page is the equal-millisecond page
+    calls = 0
+
+    def shift() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 4:  # before the walk's second offset page: one record leaves the value
+            state.set_now(SYNC_AT)
+            state.update("contacts", "5000000", lastname="Moved")
+
+    state.on_request(shift)
+    ids = {r["id"] for r in client(config, page=10).changed("contacts", 0, SYNC_MS)}
+    assert ids == {str(5_000_000 + i) for i in range(30)}
+
+
+def test_walk_by_id_survives_shifts_on_every_pass(config: Config, state: HubSpotState) -> None:
+    # Found by review: with an offset walk, these moves made record #20 skipped twice.
+    for rec in list(state.records["contacts"].values()):
+        state.delete("contacts", rec.id)
+    state.add_contacts(30)
+    calls = 0
+
+    def leave(*ids: int) -> None:
+        state.set_now(SYNC_AT)
+        for i in ids:
+            state.update("contacts", str(5_000_000 + i), lastname="Moved")
+
+    def shift() -> None:
+        nonlocal calls
+        calls += 1
+        if calls == 5:
+            leave(0)
+        if calls == 6:
+            leave(*range(1, 10))
+        if calls == 7:
+            leave(10)
+
+    state.on_request(shift)
+    ids = {r["id"] for r in client(config, page=10).changed("contacts", 0, SYNC_MS)}
+    assert {str(5_000_000 + i) for i in range(11, 30)} <= ids

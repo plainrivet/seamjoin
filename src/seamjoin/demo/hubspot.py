@@ -201,14 +201,21 @@ class HubSpotState:
         }
         self.records[object_type][id_] = Record(id_, full, created, updated)
 
-    def add_contacts(self, n: int) -> None:
-        """Add n contacts with ids from 5000000 on (for paging tests past the 10,000 cap)."""
+    def add_contacts(self, n: int, step: timedelta = timedelta(0), start: int = 5_000_000) -> None:
+        """Add n contacts with ids from `start` on, modified `step` apart, ending at `now`
+        (step 0: all share one millisecond)."""
         with self.lock:
             for i in range(n):
+                at = self.now - step * (n - 1 - i)
                 self._add(
-                    "contacts", str(5_000_000 + i), self.now, self.now,
+                    "contacts", str(start + i), at, at,
                     {"firstname": f"Extra{i}", "lastname": "Contact", "email": None, "phone": None},
                 )  # fmt: skip
+
+    def delete(self, object_type: str, id_: str) -> None:
+        """Hard delete: gone from search and from both lists."""
+        with self.lock:
+            del self.records[object_type][id_]
 
     # Control methods for tests.
 
@@ -272,6 +279,17 @@ class HubSpotState:
 # Pure functions: filter, sort, page, shape.
 
 
+MAX_LIST_LIMIT = 100  # measured live 2026-12-19
+LIST_LIMIT_400 = "You can only request at most 100 objects in one request."
+
+
+def _list_limit(raw: str) -> int:
+    limit = _limit(raw)
+    if limit > MAX_LIST_LIMIT:
+        raise ApiError(400, LIST_LIMIT_400, {"category": "VALIDATION_ERROR"})
+    return limit
+
+
 def _limit(raw: object) -> int:
     if isinstance(raw, str):
         try:
@@ -323,7 +341,8 @@ def parse_filters(schema: set[str], body: dict[str, Any]) -> list[list[Filter]]:
             if op not in _OPERATORS or "value" not in f:
                 raise ApiError(400)
             try:
-                value: Any = int(str(f["value"])) if name in DATE_PROPS else str(f["value"])
+                numeric = name in DATE_PROPS or name == "hs_object_id"
+                value: Any = int(str(f["value"])) if numeric else str(f["value"])
             except ValueError:
                 raise ApiError(400) from None
             out.append((name, op, value))
@@ -337,7 +356,9 @@ def _value(rec: Record, name: str) -> int | str | None:
     raw = rec.props.get(name)
     if raw is None:
         return None
-    return epoch_ms(raw) if name in DATE_PROPS else raw
+    if name in DATE_PROPS:
+        return epoch_ms(raw)
+    return int(raw) if name == "hs_object_id" else raw  # HubSpot compares ids as numbers
 
 
 def _passes(rec: Record, f: Filter) -> bool:
@@ -449,7 +470,7 @@ def _page_by_id(items: list[Any], after: int, limit: int) -> tuple[list[Any], st
 def list_objects(
     state: HubSpotState, object_type: str, query: dict[str, list[str]], link_base: str
 ) -> dict[str, Any]:
-    limit = _limit(query.get("limit", ["10"])[0])
+    limit = _list_limit(query.get("limit", ["10"])[0])
     after = _after(query.get("after", [None])[0])
     archived = query.get("archived", ["false"])[0] == "true"
     props = query.get("properties", [""])[0]
@@ -467,7 +488,7 @@ def list_objects(
 
 
 def list_owners(state: HubSpotState, query: dict[str, list[str]], link_base: str) -> dict[str, Any]:
-    limit = _limit(query.get("limit", ["10"])[0])
+    limit = _list_limit(query.get("limit", ["10"])[0])
     after = _after(query.get("after", [None])[0])
     page, next_after = _page_by_id(state.owners, after, limit)
     out: dict[str, Any] = {"results": page}
