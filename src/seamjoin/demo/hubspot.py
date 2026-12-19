@@ -1,0 +1,569 @@
+"""An emulator of the slice of the HubSpot CRM API that seamjoin reads. Stdlib only.
+
+It serves a `Company` (see company.py) over local HTTP. Tests and the demo talk to it instead
+of live HubSpot. It is not HubSpot: `tests/contract/test_hubspot_live.py` compares its response
+shapes with a live test account, and only shapes. Behaviour that was not measured is marked
+"NOT measured" below.
+
+Sources (read 2026-12-19):
+- Search guide, https://developers.hubspot.com/docs/api-reference/search/guide : at most 200
+  objects per page; at most 10,000 results per query, paging past that is a 400; `after` comes
+  from `paging.next.after` and is an integer string; no `paging` key means no more results;
+  at most 5 filterGroups with 6 filters each and 18 filters in all; one sort only; date filter
+  values are epoch milliseconds as strings; archived objects never appear in search; the search
+  rate limit is 5 requests per second per account.
+- Usage guidelines, https://developers.hubspot.com/docs/developer-tooling/platform/usage-guidelines :
+  a 429 body has status, message, errorType "RATE_LIMIT", correlationId, policyName ("DAILY" or
+  "SECONDLY") and requestId. The page does not mention Retry-After, so the emulator sends none
+  unless `fail_next(retry_after=...)` asks for it.
+- Versioning, https://developers.hubspot.com/docs/developer-tooling/platform/versioning :
+  date-based paths since 2026-03-30; the current version is 2026-09.
+- Response shapes were observed on a live test account on 2026-12-19 (shapes only, no values).
+
+Notes are not emulated in this step: the first question does not need them and the scope the
+notes endpoint requires was not verified.
+"""
+
+import json
+import operator
+import threading
+import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, cast
+from urllib.parse import parse_qs, urlsplit
+
+from seamjoin.demo.company import CLOSED_STAGES, STAGES, Company
+
+API_VERSION = "2026-09"
+
+MAX_LIMIT = 200
+MAX_OFFSET = 10_000
+MAX_GROUPS = 5
+MAX_FILTERS_PER_GROUP = 6
+MAX_FILTERS_TOTAL = 18
+
+LAST_MODIFIED = {"contacts": "lastmodifieddate", "deals": "hs_lastmodifieddate"}
+DATE_PROPS = frozenset({"createdate", "lastmodifieddate", "hs_lastmodifieddate"})
+CONTACT_PROPS = ("firstname", "lastname", "email", "phone", "createdate", "lastmodifieddate")
+DEAL_PROPS = (
+    "dealname", "dealstage", "pipeline", "hubspot_owner_id", "createdate", "hs_lastmodifieddate",
+    "closedate", "amount",
+)  # fmt: skip
+DEFAULT_PROPS = {
+    "contacts": ("createdate", "email", "firstname", "hs_object_id", "lastmodifieddate", "lastname"),
+    "deals": (
+        "dealname", "amount", "closedate", "pipeline", "dealstage", "createdate",
+        "hs_lastmodifieddate", "hs_object_id",
+    ),
+}  # fmt: skip
+
+GENERIC_400 = "There was a problem with the request."
+CAP_400 = (
+    "This endpoint is limited to 10000 total results for any given query. "
+    "Try adding filters or updating your query to return fewer results."
+)
+_EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
+_OPERATORS = {
+    "EQ": operator.eq,
+    "GT": operator.gt,
+    "GTE": operator.ge,
+    "LT": operator.lt,
+    "LTE": operator.le,
+}
+
+
+def ms(dt: datetime) -> str:
+    """Format like live HubSpot: UTC, millisecond precision, trailing Z."""
+    dt = dt.astimezone(UTC)
+    return dt.strftime("%Y-%m-%dT%H:%M:%S.") + f"{dt.microsecond // 1000:03d}Z"
+
+
+def epoch_ms(value: datetime | str) -> int:
+    dt = datetime.fromisoformat(value) if isinstance(value, str) else value
+    return (dt - _EPOCH) // timedelta(milliseconds=1)
+
+
+class ApiError(Exception):
+    def __init__(
+        self,
+        status: int,
+        message: str = GENERIC_400,
+        extra: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.status = status
+        # `status` is "error" (measured live on 2026-12-19).
+        self.body: dict[str, Any] = {
+            "status": "error",
+            "message": message,
+            "correlationId": str(uuid.uuid4()),
+            **(extra or {}),
+        }
+        self.headers = headers or {}
+
+
+@dataclass
+class Record:
+    id: str
+    props: dict[str, str | None]
+    created: datetime
+    updated: datetime
+    archived: bool = False
+    archived_at: datetime | None = None
+
+
+class HubSpotState:
+    def __init__(self, now: datetime) -> None:
+        self.lock = threading.Lock()
+        self.now = now
+        self.records: dict[str, dict[str, Record]] = {"contacts": {}, "deals": {}}
+        self.schema: dict[str, set[str]] = {
+            "contacts": {*CONTACT_PROPS, "hs_object_id"},
+            "deals": {*DEAL_PROPS, "hs_object_id"},
+        }
+        self.owners: list[dict[str, Any]] = []
+        self.pipelines: list[dict[str, Any]] = []
+        self._fault: tuple[int, int | None, str] | None = None
+        self._fault_left = 0
+        self._hooks: list[Callable[[], None]] = []
+
+    @classmethod
+    def from_company(cls, company: Company, now: datetime) -> "HubSpotState":
+        state = cls(now)
+        for c in company.contacts:
+            state._add("contacts", c.id, c.created_at, c.updated_at, {
+                "firstname": c.first_name, "lastname": c.last_name, "email": c.email,
+                "phone": c.phone,
+            })  # fmt: skip
+        for d in company.deals:
+            state._add("deals", d.id, d.created_at, d.updated_at, {
+                "dealname": d.name, "dealstage": d.stage, "pipeline": "default",
+                "hubspot_owner_id": d.manager_id, "closedate": None, "amount": None,
+            })  # fmt: skip
+        for m in company.managers:
+            user_id = 5_000_000 + int(m.id)
+            state.owners.append({
+                "id": m.id, "email": m.email, "firstName": m.first_name,
+                "lastName": m.last_name, "type": "PERSON", "userId": user_id,
+                "userIdIncludingInactive": user_id, "createdAt": ms(now), "updatedAt": ms(now),
+                "archived": False,
+            })  # fmt: skip
+        stamp = now.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")  # pipelines: no ms
+        stages = [
+            {
+                "id": name,
+                "label": name.capitalize(),
+                "displayOrder": i,
+                "metadata": {
+                    "isClosed": "true" if name in CLOSED_STAGES else "false",
+                    # The probability values are made up: only the type (string) was observed.
+                    "probability": "1.0"
+                    if name == "done"
+                    else "0.0"
+                    if name == "declined"
+                    else "0.5",
+                },
+                "createdAt": stamp,
+                "updatedAt": stamp,
+                # The value is made up: only the type (string) was observed.
+                "writePermissions": "CRM_PERMISSIONS_ENFORCEMENT",
+                "archived": False,
+            }
+            for i, name in enumerate(STAGES)
+        ]
+        state.pipelines.append({
+            "id": "default", "label": "Repairs", "displayOrder": 0, "createdAt": stamp,
+            "updatedAt": stamp, "archived": False, "stages": stages,
+        })  # fmt: skip
+        return state
+
+    def _add(
+        self,
+        object_type: str,
+        id_: str,
+        created: datetime,
+        updated: datetime,
+        props: dict[str, str | None],
+    ) -> None:
+        full: dict[str, str | None] = {
+            **props,
+            "createdate": ms(created),
+            LAST_MODIFIED[object_type]: ms(updated),
+            "hs_object_id": id_,
+        }
+        self.records[object_type][id_] = Record(id_, full, created, updated)
+
+    def add_contacts(self, n: int) -> None:
+        """Add n contacts with ids from 5000000 on (for paging tests past the 10,000 cap)."""
+        with self.lock:
+            for i in range(n):
+                self._add(
+                    "contacts", str(5_000_000 + i), self.now, self.now,
+                    {"firstname": f"Extra{i}", "lastname": "Contact", "email": None, "phone": None},
+                )  # fmt: skip
+
+    # Control methods for tests.
+
+    def update(self, object_type: str, id_: str, **props: str | None) -> None:
+        with self.lock:
+            rec = self.records[object_type][id_]
+            unknown = set(props) - self.schema[object_type]
+            if unknown:
+                raise KeyError(f"unknown properties: {sorted(unknown)}")
+            rec.props.update(props)
+            rec.props[LAST_MODIFIED[object_type]] = ms(self.now)
+            rec.updated = self.now
+
+    def archive(self, object_type: str, id_: str) -> None:
+        with self.lock:
+            rec = self.records[object_type][id_]
+            rec.archived = True
+            rec.archived_at = self.now
+
+    def set_now(self, now: datetime) -> None:
+        with self.lock:
+            self.now = now
+
+    def fail_next(
+        self, n: int, status: int = 429, retry_after: int | None = None, policy: str = "SECONDLY"
+    ) -> None:
+        with self.lock:
+            self._fault = (status, retry_after, policy)
+            self._fault_left = n
+
+    def drop_property(self, object_type: str, name: str) -> None:
+        with self.lock:
+            self.schema[object_type].discard(name)
+
+    def on_request(self, callback: Callable[[], None]) -> None:
+        """Call `callback` before each request is served (not before one failed by fail_next)."""
+        self._hooks.append(callback)
+
+    # Used by the HTTP handler.
+
+    def take_fault(self) -> ApiError | None:
+        with self.lock:
+            if self._fault is None or self._fault_left <= 0:
+                return None
+            self._fault_left -= 1
+            status, retry_after, policy = self._fault
+        # The message text is NOT measured; the other fields follow the usage guidelines.
+        extra = {
+            "errorType": "RATE_LIMIT",
+            "policyName": policy,
+            "requestId": str(uuid.uuid4()),
+        }
+        headers = {} if retry_after is None else {"Retry-After": str(retry_after)}
+        return ApiError(status, f"You have reached your {policy.lower()} limit.", extra, headers)
+
+    def run_hooks(self) -> None:
+        for callback in list(self._hooks):
+            callback()
+
+
+# Pure functions: filter, sort, page, shape.
+
+
+def _limit(raw: object) -> int:
+    if isinstance(raw, str):
+        try:
+            raw = int(raw)
+        except ValueError:
+            raise ApiError(400) from None
+    if not isinstance(raw, int) or isinstance(raw, bool):
+        raise ApiError(400)
+    if not 0 <= raw <= MAX_LIMIT:
+        message = f"limit must be in range [0..{MAX_LIMIT}] (actual value: {raw})"
+        raise ApiError(
+            400, message, {"category": "VALIDATION_ERROR", "context": {"limit": [message]}}
+        )
+    return raw
+
+
+def _after(raw: object) -> int:
+    if raw is None:
+        return 0
+    if not isinstance(raw, str) or not raw.isdecimal():
+        raise ApiError(400)
+    return int(raw)
+
+
+Filter = tuple[str, str, Any]
+
+
+def parse_filters(schema: set[str], body: dict[str, Any]) -> list[list[Filter]]:
+    groups = body.get("filterGroups", [])
+    if not isinstance(groups, list) or len(groups) > MAX_GROUPS:
+        raise ApiError(400)
+    parsed: list[list[Filter]] = []
+    total = 0
+    for group in groups:
+        raw = group.get("filters") if isinstance(group, dict) else None
+        if not isinstance(raw, list) or len(raw) > MAX_FILTERS_PER_GROUP:
+            raise ApiError(400)
+        total += len(raw)
+        out: list[Filter] = []
+        for f in raw:
+            if not isinstance(f, dict):
+                raise ApiError(400)
+            name, op = f.get("propertyName"), f.get("operator")
+            if name not in schema:
+                raise ApiError(400)
+            if op in ("HAS_PROPERTY", "NOT_HAS_PROPERTY"):
+                out.append((name, op, None))
+                continue
+            if op not in _OPERATORS or "value" not in f:
+                raise ApiError(400)
+            try:
+                value: Any = int(str(f["value"])) if name in DATE_PROPS else str(f["value"])
+            except ValueError:
+                raise ApiError(400) from None
+            out.append((name, op, value))
+        parsed.append(out)
+    if total > MAX_FILTERS_TOTAL:
+        raise ApiError(400)
+    return parsed
+
+
+def _value(rec: Record, name: str) -> int | str | None:
+    raw = rec.props.get(name)
+    if raw is None:
+        return None
+    return epoch_ms(raw) if name in DATE_PROPS else raw
+
+
+def _passes(rec: Record, f: Filter) -> bool:
+    name, op, expected = f
+    actual = _value(rec, name)
+    if op == "HAS_PROPERTY":
+        return actual is not None
+    if op == "NOT_HAS_PROPERTY":
+        return actual is None
+    if actual is None:
+        return False
+    return bool(_OPERATORS[op](actual, expected))
+
+
+def matches(rec: Record, groups: list[list[Filter]]) -> bool:
+    if not groups:
+        return True
+    return any(all(_passes(rec, f) for f in group) for group in groups)
+
+
+def sort_records(records: list[Record], schema: set[str], sorts: object) -> list[Record]:
+    """Default order is id ascending. One sort at most; ties by id ascending (NOT measured live)."""
+    ordered = sorted(records, key=lambda r: int(r.id))
+    if not sorts:
+        return ordered
+    if not isinstance(sorts, list) or len(sorts) > 1:
+        raise ApiError(400)
+    spec = sorts[0]
+    if not isinstance(spec, dict):
+        raise ApiError(400)
+    name, direction = spec.get("propertyName"), spec.get("direction", "ASCENDING")
+    if name not in schema or direction not in ("ASCENDING", "DESCENDING"):
+        raise ApiError(400)
+    present = [r for r in ordered if r.props.get(name) is not None]
+    missing = [r for r in ordered if r.props.get(name) is None]
+    # `sorted` is stable, also with reverse=True, so ties keep id-ascending order.
+    present.sort(key=lambda r: cast(Any, _value(r, name)), reverse=direction == "DESCENDING")
+    return present + missing  # where missing values go: NOT measured live
+
+
+def shape_item(
+    state: HubSpotState, object_type: str, rec: Record, requested: list[str] | None
+) -> dict[str, Any]:
+    """Properties are requested ∪ {createdate, hs_object_id, last-modified}, as observed live."""
+    names = requested or list(DEFAULT_PROPS[object_type])
+    names = [*names, "createdate", "hs_object_id", LAST_MODIFIED[object_type]]
+    schema = state.schema[object_type]
+    props = {n: rec.props.get(n) for n in dict.fromkeys(names) if n in schema}
+    item: dict[str, Any] = {
+        "id": rec.id,
+        "properties": props,
+        "createdAt": ms(rec.created),
+        "updatedAt": ms(rec.updated),
+        "archived": rec.archived,
+        # The format of `url` was NOT measured; only that it is a string.
+        "url": f"https://app.hubspot.com/contacts/0/record/0-{1 if object_type == 'contacts' else 3}/{rec.id}",
+    }
+    if rec.archived:
+        # archivedAt was NOT observed live; it is here because HubSpot documents archived objects.
+        item["archivedAt"] = ms(cast(datetime, rec.archived_at))
+    return item
+
+
+def _object_type(name: str) -> str:
+    if name not in ("contacts", "deals"):
+        raise ApiError(404, f"Unknown object type: {name}")
+    return name
+
+
+def search(state: HubSpotState, object_type: str, body: dict[str, Any]) -> dict[str, Any]:
+    limit = _limit(body.get("limit", 10))
+    offset = _after(body.get("after"))
+    # Measured live on 2026-12-19: after="10000" gives the generic 400, after="10001" the cap
+    # message with category API_LIMIT. Both are 400s, as the search guide says.
+    if offset == MAX_OFFSET:
+        raise ApiError(400)
+    if offset > MAX_OFFSET:
+        raise ApiError(400, CAP_400, {"category": "API_LIMIT", "context": {"after": [str(offset)]}})
+    schema = state.schema[object_type]
+    groups = parse_filters(schema, body)
+    live = [r for r in state.records[object_type].values() if not r.archived]
+    found = sort_records([r for r in live if matches(r, groups)], schema, body.get("sorts"))
+    requested = body.get("properties")
+    if requested is not None and (
+        not isinstance(requested, list) or not all(isinstance(p, str) for p in requested)
+    ):
+        raise ApiError(400)
+    page = found[offset : offset + limit]
+    out: dict[str, Any] = {
+        "total": len(found),
+        "results": [shape_item(state, object_type, r, requested) for r in page],
+    }
+    if offset + limit < len(found):
+        # Whether HubSpot sends after="10000" at the cap was NOT measured.
+        out["paging"] = {"next": {"after": str(offset + limit)}}
+    return out
+
+
+def _page_by_id(items: list[Any], after: int, limit: int) -> tuple[list[Any], str | None]:
+    """Opaque paging: `after` is the id of the first item of the page."""
+    rest = [i for i in items if int(i["id"] if isinstance(i, dict) else i.id) >= after]
+    page, more = rest[:limit], rest[limit:]
+    if not more:
+        return page, None
+    first = more[0]
+    return page, str(first["id"] if isinstance(first, dict) else first.id)
+
+
+def list_objects(
+    state: HubSpotState, object_type: str, query: dict[str, list[str]], link_base: str
+) -> dict[str, Any]:
+    limit = _limit(query.get("limit", ["10"])[0])
+    after = _after(query.get("after", [None])[0])
+    archived = query.get("archived", ["false"])[0] == "true"
+    props = query.get("properties", [""])[0]
+    requested = props.split(",") if props else None
+    records = sorted(
+        (r for r in state.records[object_type].values() if r.archived == archived),
+        key=lambda r: int(r.id),
+    )
+    page, next_after = _page_by_id(records, after, limit)
+    out: dict[str, Any] = {"results": [shape_item(state, object_type, r, requested) for r in page]}
+    if next_after is not None:
+        link = f"{link_base}?limit={limit}&after={next_after}"
+        out["paging"] = {"next": {"after": next_after, "link": link}}
+    return out
+
+
+def list_owners(state: HubSpotState, query: dict[str, list[str]], link_base: str) -> dict[str, Any]:
+    limit = _limit(query.get("limit", ["10"])[0])
+    after = _after(query.get("after", [None])[0])
+    page, next_after = _page_by_id(state.owners, after, limit)
+    out: dict[str, Any] = {"results": page}
+    if next_after is not None:
+        link = f"{link_base}?limit={limit}&after={next_after}"
+        out["paging"] = {"next": {"after": next_after, "link": link}}
+    return out
+
+
+def route(
+    state: HubSpotState, method: str, path: str, query: dict[str, list[str]], body: bytes, base: str
+) -> dict[str, Any]:
+    parts = path.strip("/").split("/")
+    if (
+        method == "POST"
+        and len(parts) == 5
+        and parts[:3] == ["crm", "objects", API_VERSION]
+        and parts[4] == "search"
+    ):
+        try:
+            parsed = json.loads(body or b"{}")
+        except ValueError:
+            raise ApiError(400) from None
+        if not isinstance(parsed, dict):
+            raise ApiError(400)
+        return search(state, _object_type(parts[3]), parsed)
+    if method == "GET":
+        link_base = f"{base}{path}"
+        if len(parts) == 4 and parts[:3] == ["crm", "objects", API_VERSION]:
+            return list_objects(state, _object_type(parts[3]), query, link_base)
+        if parts == ["crm", "owners", API_VERSION]:
+            return list_owners(state, query, link_base)
+        if parts == ["crm", "pipelines", API_VERSION, "deals"]:
+            return {"results": state.pipelines}
+    raise ApiError(404, f"No route for {method} {path}")
+
+
+class _Server(ThreadingHTTPServer):
+    state: HubSpotState
+    token: str
+
+
+class _Handler(BaseHTTPRequestHandler):
+    def do_GET(self) -> None:
+        self._serve("GET")
+
+    def do_POST(self) -> None:
+        self._serve("POST")
+
+    def log_message(self, format: str, *args: Any) -> None:
+        pass
+
+    def _serve(self, method: str) -> None:
+        server = cast(_Server, self.server)
+        state = server.state
+        url = urlsplit(self.path)
+        body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        try:
+            if self.headers.get("Authorization") != f"Bearer {server.token}":
+                raise ApiError(
+                    401,
+                    "Authentication credentials not found.",
+                    {"category": "INVALID_AUTHENTICATION"},
+                )
+            fault = state.take_fault()
+            if fault is not None:
+                raise fault
+            state.run_hooks()
+            base = f"http://{self.headers.get('Host')}"
+            with state.lock:
+                payload = route(state, method, url.path, parse_qs(url.query), body, base)
+            self._send(200, payload, {})
+        except ApiError as e:
+            self._send(e.status, e.body, e.headers)
+
+    def _send(self, status: int, payload: dict[str, Any], headers: dict[str, str]) -> None:
+        data = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        for k, v in headers.items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(data)
+
+
+@contextmanager
+def serve(state: HubSpotState, token: str) -> Iterator[str]:
+    """Run the emulator on 127.0.0.1 at a free port; yield its base URL."""
+    server = _Server(("127.0.0.1", 0), _Handler)
+    server.state = state
+    server.token = token
+    thread = threading.Thread(
+        target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
+    )
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}"
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()

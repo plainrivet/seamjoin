@@ -12,7 +12,12 @@ dependencies = [
 ]
 
 [dependency-groups]
-dev = ["pytest", "ruff", "mypy"]
+dev = [
+    "pytest",
+    "ruff",
+    "mypy",
+    "truststore>=0.10.5",
+]
 
 [build-system]
 requires = ["hatchling"]
@@ -29,3 +34,5 @@ files = ["src"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = "-m 'not live'"
+markers = ["live: calls live HubSpot with a token; run with `pytest -m live tests/contract`"]
