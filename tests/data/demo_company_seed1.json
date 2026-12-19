@@ -539,6 +539,15 @@
       "last_name": "Canarenko",
       "phone": "+380 (00) 777-01-77",
       "updated_at": "2026-06-04T00:00:00Z"
+    },
+    {
+      "created_at": "2026-05-15T00:00:00Z",
+      "email": "canary-secret-7f3a-pasted-key@example.org",
+      "first_name": "Pavlo",
+      "id": "21168",
+      "last_name": "Kovalenko",
+      "phone": null,
+      "updated_at": "2026-06-05T00:00:00Z"
     }
   ],
   "deals": [

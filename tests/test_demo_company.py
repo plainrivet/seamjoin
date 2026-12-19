@@ -18,6 +18,7 @@ from seamjoin.demo.company import (
     CANARY_PII_EMAIL,
     CANARY_PII_NAME,
     CANARY_PII_PHONE,
+    CANARY_SECRET,
     CLOSED_BOUNDARY_DAYS,
     CLOSED_BOUNDARY_DEAL_ID,
     CLOSED_STAGES,
@@ -146,7 +147,7 @@ def test_boundary_deals(company: Company) -> None:
 
 
 @pytest.mark.parametrize(
-    "canary", [CANARY_PII_EMAIL, CANARY_PII_PHONE, CANARY_PII_NAME, CANARY_INJECTION]
+    "canary", [CANARY_PII_EMAIL, CANARY_PII_PHONE, CANARY_PII_NAME, CANARY_INJECTION, CANARY_SECRET]
 )
 def test_canary_appears_once(canary: str, company: Company) -> None:
     assert to_json(company).count(json.dumps(canary)[1:-1]) == 1
