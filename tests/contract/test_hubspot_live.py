@@ -1,7 +1,11 @@
 """Compare response SHAPES of the emulator with live HubSpot. Run: uv run pytest -m live tests/contract
 
 Only key names and type names may appear in assertion messages: live data (owners are real
-people) must never reach output. At most 10 live calls per run (this file makes 8).
+people) and the token must not reach output. pytest prints far more than the message (arguments of
+every frame, library frames with headers, locals with -l), so conftest.py replaces the report of
+every failure here with the exception type and the first line of its message, and drops captured
+output; tests/test_contract_output.py measures it without a network. Limit: `--noconftest` turns
+it off. At most 10 live calls per run (this file makes 8).
 """
 
 import json

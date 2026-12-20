@@ -402,7 +402,8 @@ def sort_records(records: list[Record], schema: set[str], sorts: object) -> list
 def shape_item(
     state: HubSpotState, object_type: str, rec: Record, requested: list[str] | None
 ) -> dict[str, Any]:
-    """Properties are requested ∪ {createdate, hs_object_id, last-modified}, as observed live."""
+    """Properties are requested ∪ {createdate, hs_object_id, last-modified}, as observed live
+    (the list of archived records without `properties` then drops hs_object_id: list_objects)."""
     names = requested or list(DEFAULT_PROPS[object_type])
     names = [*names, "createdate", "hs_object_id", LAST_MODIFIED[object_type]]
     schema = state.schema[object_type]
@@ -481,6 +482,9 @@ def list_objects(
     )
     page, next_after = _page_by_id(records, after, limit)
     out: dict[str, Any] = {"results": [shape_item(state, object_type, r, requested) for r in page]}
+    if archived and requested is None:  # measured live 20.12.2026: no hs_object_id here
+        for item in out["results"]:
+            item["properties"].pop("hs_object_id", None)
     if next_after is not None:
         link = f"{link_base}?limit={limit}&after={next_after}"
         out["paging"] = {"next": {"after": next_after, "link": link}}

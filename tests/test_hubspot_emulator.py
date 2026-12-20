@@ -275,6 +275,7 @@ def test_archived_hidden_from_search_and_shown_only_when_asked(hub: Hub) -> None
     item = archived["results"][0]
     assert set(item) == ITEM_KEYS | {"archivedAt"}
     assert item["archived"] is True and item["archivedAt"] == "2026-12-19T09:00:00.000Z"
+    assert "hs_object_id" not in item["properties"]  # as live HubSpot answers this list
     assert set(archived) == {"results"}
 
 
