@@ -39,6 +39,24 @@ SYNC_MS = int(SYNC_AT.timestamp() * 1000)
 ANCHOR = SYNC_AT - timedelta(days=1)
 
 
+TABLES = ("hubspot_contacts", "hubspot_deals", "hubspot_owners", "hubspot_deal_stages")
+V, TS = "character varying", "timestamp with time zone"
+RAW_TYPES = {
+    "hubspot_contacts": {
+        "id": V, "firstname": V, "lastname": V, "email": V, "phone": V, "createdate": TS,
+        "lastmodifieddate": TS,
+    },
+    "hubspot_deals": {
+        "id": V, "dealname": V, "dealstage": V, "pipeline": V, "hubspot_owner_id": V,
+        "createdate": TS, "hs_lastmodifieddate": TS,
+    },
+    "hubspot_owners": {"id": V, "first_name": V, "last_name": V, "email": V},
+    "hubspot_deal_stages": {
+        "pipeline_id": V, "id": V, "label": V, "display_order": "bigint", "is_closed": "boolean",
+    },
+}  # fmt: skip
+
+
 def _connect() -> Any:
     try:
         return psycopg2.connect(DB_URL, connect_timeout=3)
@@ -138,21 +156,26 @@ def test_second_sync_reads_only_changes(conn: Any, state: HubSpotState, config: 
         assert cur.fetchone()[0] == 0
 
 
-def test_change_during_read_loses_nothing(conn: Any, state: HubSpotState, config: Config) -> None:
+def test_change_during_read_loses_nothing(
+    conn: Any, state: HubSpotState, config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
     order = sorted(state.records["contacts"].values(), key=lambda r: (r.updated, int(r.id)))
     first, later = order[0].id, order[30].id
-    calls = 0
+    hub = client(config, page=5)
+    read = hub.changed
 
-    def change() -> None:
-        nonlocal calls
-        calls += 1
-        if calls == 2:  # after the first page of contacts was served
-            state.set_now(SYNC_AT)
-            state.update("contacts", first, lastname="Moved")
-            state.update("contacts", later, lastname="Moved")
+    def changed(object_type: str, lower_ms: int, upper_ms: int) -> Iterator[dict[str, Any]]:
+        # The change lands after the first page of contacts, whatever order dlt reads its
+        # resources in (counting requests broke when that order moved).
+        for i, record in enumerate(read(object_type, lower_ms, upper_ms)):
+            yield record
+            if object_type == "contacts" and i == 4:
+                state.set_now(SYNC_AT)
+                state.update("contacts", first, lastname="Moved")
+                state.update("contacts", later, lastname="Moved")
 
-    state.on_request(change)
-    runs = run(config, page=5)
+    monkeypatch.setattr(hub, "changed", changed)
+    runs = sync.run(config, now_ms=SYNC_MS, hub=hub)
     # `later` changed after the upper bound before it was read: it belongs to the next sync,
     # and reconciliation does not count it as lost. Nothing else is missing.
     assert all(r.ok for r in runs)
@@ -259,6 +282,73 @@ def test_empty_source_list_deletes_nothing(conn: Any, state: HubSpotState, confi
     assert len(raw_ids(conn, "deals")) == len(
         source_ids(HubSpotState.from_company(COMPANY, ANCHOR), "deals")
     )
+
+
+def raw_columns(conn: Any, table: str) -> dict[str, str]:
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT column_name, data_type FROM information_schema.columns"
+            " WHERE table_schema = 'raw' AND table_name = %s AND column_name NOT LIKE '\\_dlt%%'",
+            (table,),
+        )
+        return dict(cur.fetchall())
+
+
+def test_account_with_no_contacts_and_no_owners_syncs(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    # dlt creates a table only from data: before the tables were declared, this account failed
+    # every sync on a missing raw.hubspot_contacts (measured 20.12.2026).
+    for rec in list(state.records["contacts"].values()):
+        state.delete("contacts", rec.id)
+    state.owners.clear()
+    assert_in_step(conn, state, run(config))
+    assert raw_ids(conn, "contacts") == []
+    with conn.cursor() as cur:
+        cur.execute("SELECT count(*), count(manager_name) FROM business.open_deals")
+        open_deals, named = cur.fetchone()
+        cur.execute("SELECT count(*) FROM core.people")
+        assert cur.fetchone() == (0,)
+    conn.commit()  # a read left open would hold the lock the next sync needs
+    assert (open_deals > 0, named) == (True, 0)
+    # The first contact arrives into the table the empty sync created.
+    state.set_now(SYNC_AT)
+    state.add_contacts(1)
+    assert_in_step(conn, state, run(config, at_ms=SYNC_MS + 3_600_000))
+    assert raw_ids(conn, "contacts") == ["5000000"]
+
+
+def test_tables_have_the_declared_types_with_or_without_data(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    # The types dlt inferred before the columns were declared (measured 20.12.2026): an install
+    # made earlier keeps its tables as they are.
+    run(config)
+    assert {t: raw_columns(conn, t) for t in TABLES} == RAW_TYPES
+    with conn.cursor() as cur:
+        cur.execute("DROP SCHEMA raw CASCADE; DROP SCHEMA meta CASCADE")
+    conn.commit()
+    for obj in ("contacts", "deals"):
+        for rec in list(state.records[obj].values()):
+            state.delete(obj, rec.id)
+    state.owners.clear()
+    assert_in_step(conn, state, run(config))
+    assert {t: raw_columns(conn, t) for t in TABLES[:3]} == {t: RAW_TYPES[t] for t in TABLES[:3]}
+
+
+def test_empty_stage_list_stops_the_sync_and_keeps_the_stages(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    run(config)
+    state.pipelines.clear()
+    with pytest.raises(Exception) as caught:
+        run(config, at_ms=SYNC_MS + 3_600_000)
+    assert "HubSpot listed no deal stages" in chain(caught.value)
+    with conn.cursor() as cur:
+        cur.execute("SELECT id FROM raw.hubspot_deal_stages WHERE is_closed ORDER BY id")
+        assert [r[0] for r in cur.fetchall()] == ["declined", "done"]
+        cur.execute("SELECT error FROM meta.sync_runs ORDER BY id DESC LIMIT 1")
+        assert cur.fetchone() == ("PipelineStepFailed",)
 
 
 def test_record_exactly_at_the_upper_bound(conn: Any, state: HubSpotState, config: Config) -> None:

@@ -1,4 +1,8 @@
-"""dlt resources for `raw`: changed contacts and deals, all owners and deal stages."""
+"""dlt resources for `raw`: changed contacts and deals, all owners and deal stages.
+
+Every column is declared, and every resource asks dlt to create its table even when it yields no
+rows: dlt creates a table only from data, and an account with no contacts or owners would
+otherwise have no table for reconciliation and `core` to read, so every sync failed."""
 
 from collections.abc import Iterator
 from typing import Any
@@ -6,30 +10,54 @@ from typing import Any
 import dlt
 from dlt.sources import DltResource
 
-from seamjoin.connectors.hubspot.api import LAST_MODIFIED, HubSpot
+from seamjoin.connectors.hubspot.api import PROPERTIES, HubSpot, SyncError
+
+TIMESTAMPS = {"createdate", "lastmodifieddate", "hs_lastmodifieddate"}
 
 
-def timestamp() -> Any:
-    # A new dict per call: one module-level dict shared by the contacts and deals resources gave
+def columns(types: dict[str, str]) -> Any:
+    # New dicts per call: one module-level dict shared by the contacts and deals resources gave
     # contacts a phantom column hs_lastmodifieddate (measured; dlt writes into the hint).
-    return {"data_type": "timestamp"}
+    return {name: {"data_type": t} for name, t in types.items()}
+
+
+def with_table(rows: Iterator[dict[str, Any]]) -> Iterator[Any]:
+    yield dlt.mark.materialize_table_schema()
+    yield from rows
+
+
+def stages_or_stop(rows: Iterator[dict[str, Any]]) -> Iterator[dict[str, Any]]:
+    """Deal stages replace the table, and a deal whose stage is missing counts as open: an empty
+    stage list would turn every closed deal open. HubSpot refuses to delete a pipeline that holds
+    records (knowledge.hubspot.com, "Set up and manage object pipelines"); every deal carries a
+    `pipeline` property (read as such, not checked on a live deal), so with deals in the account
+    an empty list is a broken answer: stop before anything is replaced. Limit: an account with no
+    pipelines at all fails here too, loudly."""
+    got = list(rows)
+    if not got:
+        raise SyncError("HubSpot listed no deal stages: the stages table is kept as it was")
+    yield from got
 
 
 def resources(hub: HubSpot, upper_ms: int) -> list[DltResource]:
     """`upper_ms` is fixed for the whole sync; the cursor moves to it only after a good load."""
 
     def changed(object_type: str) -> DltResource:
-        prop = LAST_MODIFIED[object_type]
+        types = {"id": "text"} | {
+            p: "timestamp" if p in TIMESTAMPS else "text" for p in PROPERTIES[object_type]
+        }
 
         @dlt.resource(
             name=f"hubspot_{object_type}",
             primary_key="id",
             write_disposition="merge",
-            columns={"createdate": timestamp(), prop: timestamp()},
+            columns=columns(types),
         )
-        def read() -> Iterator[dict[str, Any]]:
+        def read() -> Iterator[Any]:
             state = dlt.current.resource_state()
-            yield from hub.changed(object_type, int(state.get("cursor_ms", 0)), upper_ms)
+            yield from with_table(
+                hub.changed(object_type, int(state.get("cursor_ms", 0)), upper_ms)
+            )
             # dlt saves resource state only when the whole extract finishes and ships it in the
             # same load package; a crash before that keeps the old cursor, and sync.run loads an
             # interrupted package before extracting again.
@@ -38,12 +66,25 @@ def resources(hub: HubSpot, upper_ms: int) -> list[DltResource]:
         return read
 
     owners = dlt.resource(
-        hub.owners(), name="hubspot_owners", primary_key="id", write_disposition="replace"
+        with_table(hub.owners()),
+        name="hubspot_owners",
+        primary_key="id",
+        write_disposition="replace",
+        columns=columns({"id": "text", "first_name": "text", "last_name": "text", "email": "text"}),
     )
     stages = dlt.resource(
-        hub.stages(),
+        stages_or_stop(hub.stages()),  # never empty: no table to create ahead
         name="hubspot_deal_stages",
         primary_key=("pipeline_id", "id"),
         write_disposition="replace",
+        columns=columns(
+            {
+                "pipeline_id": "text",
+                "id": "text",
+                "label": "text",
+                "display_order": "bigint",
+                "is_closed": "bool",
+            }
+        ),
     )
     return [changed("contacts"), changed("deals"), owners, stages]
