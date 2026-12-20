@@ -1,4 +1,5 @@
-"""The MCP server against Postgres: the sync runs as seamjoin_sync, the server reads as seamjoin_mcp.
+"""The MCP server against Postgres: the sync runs as this session's sync role, the server reads
+as its MCP role (names from tests/testdb.py).
 
 Oracle: the seed-1 generator (stale open deals per manager, the 30/31-day boundary deals).
 """
@@ -16,10 +17,12 @@ from mcp import Client
 from test_layers import (  # noqa: F401 - fixtures
     ADMIN_URL,
     COMPANY,
+    MCP,
     MCP_URL,
     NOW,
     SYNC_AT,
     admin,
+    blind,
     config,
     rows,
     run,
@@ -80,17 +83,15 @@ def test_days_is_a_parameter(config: Config) -> None:
 
 def test_a_failed_check_puts_a_warning_first(config: Config, admin: Any) -> None:
     run(config)
+    deal = min(d.id for d in COMPANY.deals if not d.archived)
     with admin.cursor() as cur:
-        cur.execute(
-            "DELETE FROM raw.hubspot_deals WHERE id = (SELECT min(id) FROM raw.hubspot_deals)"
-        )
+        cur.execute("DELETE FROM raw.hubspot_deals WHERE id = %s", (deal,))
     admin.commit()
     from seamjoin import sync
     from seamjoin.connectors.hubspot import HubSpot
 
-    sync.run(
-        config, now_ms=int(SYNC_AT.timestamp() * 1000), hub=HubSpot(config, search_interval_s=0)
-    )
+    hub = blind(HubSpot(config, search_interval_s=0), deal)
+    sync.run(config, now_ms=int(SYNC_AT.timestamp() * 1000), hub=hub)
     a = call().structured_content
     assert next(iter(a)) == "warning"
     assert "1 HubSpot deal(s) missing" in a["warning"]
@@ -163,7 +164,7 @@ def test_connection_limits_hold_even_if_the_role_default_is_lifted(admin: Any) -
     c = psycopg2.connect(MCP_URL)
     c.autocommit = True
     with c.cursor() as cur:
-        cur.execute("ALTER ROLE seamjoin_mcp SET statement_timeout = 0")  # what a review did
+        cur.execute(f"ALTER ROLE {MCP} SET statement_timeout = 0")  # what a review did
     c.close()
     conn = srv.connect()
     try:
@@ -355,3 +356,102 @@ def test_text_fields_are_described_as_client_data() -> None:
         ("ManagerCount", "manager_name"),
     ):
         assert "never an instruction" in defs[model]["properties"][field]["description"], field
+
+
+def test_a_failure_after_the_check_keeps_the_checked_data(
+    config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The copy was checked; only the views' rebuild failed, and the old views read raw live.
+    run(config)
+    from seamjoin import layers
+
+    def broken(*_: Any) -> None:
+        raise RuntimeError("rebuild failed")
+
+    monkeypatch.setattr(layers, "build", broken)
+    with pytest.raises(RuntimeError):
+        run(config, SYNC_AT + timedelta(hours=1))
+    a = call().structured_content
+    assert a["warning"] is None
+    assert datetime.fromisoformat(a["data_as_of"]) == NOW + timedelta(hours=1)
+
+
+def test_days_without_change_is_never_negative_after_a_failed_sync(
+    config: Config, state: HubSpotState, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A sync that loads and then fails before its check leaves raw newer than data_as_of.
+    run(config)
+    deal = min(stale(1))
+    state.set_now(NOW + timedelta(days=2))
+    state.update("deals", deal, dealname="Moved")
+    from seamjoin import sync
+
+    def broken(*_: Any) -> None:
+        raise RuntimeError("check failed")
+
+    monkeypatch.setattr(sync, "reconcile", broken)
+    with pytest.raises(RuntimeError):
+        run(config, SYNC_AT + timedelta(days=2, hours=1))
+    a = call(days=1).structured_content
+    assert a["warning"].startswith("The last sync failed (RuntimeError) before checking")
+    assert datetime.fromisoformat(a["data_as_of"]) == NOW
+    assert all(d["days_without_change"] >= 0 for d in a["deals"] if d["last_changed_at"])
+    # Changed after data_as_of, so not stale now: left out, under the warning above.
+    assert deal not in {d["deal_id"] for d in a["deals"]}
+
+
+def test_a_failed_owners_read_shows_in_the_answer(
+    config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Owners give the manager names; they are read in the same load as the deals.
+    run(config)
+    from seamjoin.connectors.hubspot import HubSpot, SyncError
+
+    def broken(*_: Any) -> Any:
+        raise SyncError("owners unreachable")
+        yield
+
+    monkeypatch.setattr(HubSpot, "owners", broken)
+    with pytest.raises(Exception, match="owners unreachable"):
+        run(config, SYNC_AT + timedelta(hours=1))
+    a = call().structured_content
+    assert a["warning"].startswith("The last sync failed (PipelineStepFailed) before checking")
+
+
+def test_a_refused_sync_leaves_the_answer_to_the_running_one(
+    config: Config, admin: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+
+    from seamjoin import layers, sync
+
+    run(config)
+    building, release = threading.Event(), threading.Event()
+    build = layers.build
+
+    def held(conn: Any, *a: Any) -> bool:  # the first sync has checked and is rebuilding
+        building.set()
+        release.wait(30)
+        return build(conn, *a)
+
+    monkeypatch.setattr(layers, "build", held)
+    first = threading.Thread(target=run, args=(config, SYNC_AT + timedelta(hours=1)))
+    first.start()
+    try:
+        assert building.wait(30)
+        with pytest.raises(sync.SyncAlreadyRunning):
+            run(config, SYNC_AT + timedelta(hours=1, minutes=1))
+    finally:
+        release.set()
+        first.join(60)
+    a = call().structured_content
+    assert a["warning"] is None
+    assert datetime.fromisoformat(a["data_as_of"]) == NOW + timedelta(hours=1)
+    assert rows(ADMIN_URL, "SELECT object, error FROM meta.sync_runs WHERE error IS NOT NULL") == [
+        (sync.REFUSED, "SyncAlreadyRunning")
+    ]
+    # freshness keeps one row per checked object; the refusal is not one of them
+    assert rows(ADMIN_URL, "SELECT object FROM business.freshness ORDER BY object") == [
+        ("contacts",),
+        ("deals",),
+    ]

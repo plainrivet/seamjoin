@@ -2,7 +2,8 @@
 
 Oracle: reconciliation (a separate function) compares the full id set in the emulator with
 `raw`; every test ends with zero lost ids and zero duplicates. Needs Postgres from
-`docker compose up -d` (or SEAMJOIN_TEST_DB_URL); without it the tests are skipped.
+`docker compose up -d` (or SEAMJOIN_TEST_DB_URL) as a user that may create databases and roles
+(CREATEDB, CREATEROLE): each session gets its own (tests/testdb.py). Without them the tests skip.
 """
 
 import os
@@ -18,6 +19,7 @@ from typing import Any
 
 import psycopg2  # type: ignore[import-untyped]
 import pytest
+from testdb import ADMIN_URL
 
 from seamjoin import sync
 from seamjoin.config import Config
@@ -29,9 +31,7 @@ from seamjoin.meta import Run
 
 pytestmark = pytest.mark.db
 
-DB_URL = os.environ.get(
-    "SEAMJOIN_TEST_DB_URL", "postgresql://seamjoin:seamjoin_local@127.0.0.1:56432/seamjoin"
-)
+DB_URL = ADMIN_URL  # this session's own database
 TOKEN = "test-token"
 COMPANY = generate(1, datetime(2026, 12, 1, tzinfo=UTC))
 SYNC_AT = datetime(2026, 12, 2, tzinfo=UTC)
@@ -65,7 +65,7 @@ def _connect() -> Any:
 
 
 @pytest.fixture
-def conn() -> Iterator[Any]:
+def conn(test_database: None) -> Iterator[Any]:
     c = _connect()
     with c.cursor() as cur:
         cur.execute("DROP SCHEMA IF EXISTS raw CASCADE; DROP SCHEMA IF EXISTS meta CASCADE")
@@ -503,3 +503,91 @@ def test_raw_columns_are_exactly_the_requested_properties(conn: Any, config: Con
             )
             got = {r[0] for r in cur.fetchall()}
         assert got == {"id", *PROPERTIES[obj]}, obj
+
+
+def test_a_lost_record_is_read_again_by_the_same_sync(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    # The cursor is already past both records: only reconciliation knows they are wrong.
+    run(config)
+    absent, stale = sorted(source_ids(state, "deals"))[:2]
+    with conn.cursor() as cur:
+        cur.execute("DELETE FROM raw.hubspot_deals WHERE id = %s", (absent,))
+        cur.execute(
+            "UPDATE raw.hubspot_deals SET dealname = 'Old', hs_lastmodifieddate ="
+            " hs_lastmodifieddate - interval '1 millisecond' WHERE id = %s",
+            (stale,),
+        )
+    conn.commit()
+    runs = run(config, at_ms=SYNC_MS + 3_600_000)  # nothing changed in HubSpot since
+    assert_in_step(conn, state, runs)
+    with conn.cursor() as cur:
+        cur.execute("SELECT dealname FROM raw.hubspot_deals WHERE id = %s", (stale,))
+        assert cur.fetchone() == (state.records["deals"][stale].props["dealname"],)
+        cur.execute("SELECT object, lost, ok FROM meta.sync_runs ORDER BY id")
+        # first sync; this sync's check (both lost); the check after the second read
+        assert cur.fetchall()[2:] == [
+            ("contacts", 0, True), ("deals", 2, False), ("contacts", 0, True), ("deals", 0, True),
+        ]  # fmt: skip
+
+
+def test_a_second_sync_at_once_refuses_and_the_first_finishes(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    reading, release = threading.Event(), threading.Event()
+
+    def hold() -> None:  # the first sync's first request waits: it is in its reading phase
+        if not reading.is_set():
+            reading.set()
+            release.wait(30)
+
+    state.on_request(hold)
+    got: list[list[Run]] = []
+    first = threading.Thread(target=lambda: got.append(run(config)))
+    first.start()
+    try:
+        assert reading.wait(30)
+        with pytest.raises(sync.SyncAlreadyRunning):
+            run(config)  # the same database and the same dlt folder, as two cron runs
+        with conn.cursor() as cur:  # a table lock in meta, which the MCP role cannot reach
+            cur.execute(
+                "SELECT locktype, relation::regclass::text, mode FROM pg_locks"
+                " WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())"
+                " AND (locktype = 'advisory' OR relation = to_regclass(%s))",
+                (sync.LOCK,),
+            )
+            assert cur.fetchall() == [("relation", sync.LOCK, "ExclusiveLock")]
+        conn.commit()
+    finally:
+        release.set()
+        first.join(60)
+    assert_in_step(conn, state, got[0])
+    with conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM raw._dlt_loads")
+        assert cur.fetchone() == (1,)  # one load: as a single sync
+        cur.execute("SELECT object, ok, error FROM meta.sync_runs ORDER BY id")
+        assert cur.fetchall() == [
+            (sync.REFUSED, False, "SyncAlreadyRunning"), ("contacts", True, None),
+            ("deals", True, None),
+        ]  # fmt: skip
+
+
+def test_a_failed_second_read_is_a_failure_before_the_check(
+    conn: Any, state: HubSpotState, config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run(config)
+    with conn.cursor() as cur:
+        cur.execute(
+            "DELETE FROM raw.hubspot_deals WHERE id = %s", (min(source_ids(state, "deals")),)
+        )
+    conn.commit()
+
+    def broken(*_: Any) -> None:
+        raise RuntimeError("second read failed")
+
+    monkeypatch.setattr(sync, "reread", broken)
+    with pytest.raises(RuntimeError):
+        run(config, at_ms=SYNC_MS + 3_600_000)
+    with conn.cursor() as cur:
+        cur.execute("SELECT object, error FROM meta.sync_runs ORDER BY id DESC LIMIT 2")
+        assert sorted(cur.fetchall()) == [("contacts", "RuntimeError"), ("deals", "RuntimeError")]

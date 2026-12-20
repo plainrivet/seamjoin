@@ -6,7 +6,8 @@
   broken answer than a CRM emptied between two syncs.
 - Lost: an id HubSpot lists, last modified before the sync's upper bound, that `raw` lacks or
   holds in an older version (a change the read missed). Any lost id marks the run not ok.
-  Ids modified at or after the bound belong to the next sync and are not counted.
+  Ids modified at or after the bound belong to the next sync and are not counted. The run
+  carries the earliest last-modified of its lost ids, for the sync to read them once more.
 """
 
 from typing import Any
@@ -29,13 +30,11 @@ def reconcile(hub: HubSpot, conn: Any, as_of_ms: int) -> list[Run]:
             gone = [] if refused else sorted(in_raw.keys() - source.keys())
             if gone:
                 cur.execute(f"DELETE FROM {table} WHERE id = ANY(%s)", (gone,))
-        lost = tuple(
-            sorted(
-                i
-                for i, mod in source.items()
-                if mod < as_of_ms and (i not in in_raw or in_raw[i] < mod)
-            )
-        )
+        lost = {
+            i: mod
+            for i, mod in source.items()
+            if mod < as_of_ms and (i not in in_raw or in_raw[i] < mod)
+        }
         run = Run(
             source="hubspot",
             object=object_type,
@@ -43,8 +42,9 @@ def reconcile(hub: HubSpot, conn: Any, as_of_ms: int) -> list[Run]:
             source_count=len(source),
             raw_count=len(in_raw) - len(gone),
             deleted=len(gone),
-            lost_ids=lost,
+            lost_ids=tuple(sorted(lost)),
             refused_empty_source=refused,
+            lost_since_ms=min(lost.values(), default=None),
         )
         record(conn, run)
         runs.append(run)

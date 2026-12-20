@@ -109,7 +109,9 @@ class StaleDeal(BaseModel):
     last_changed_at: datetime | None  # None: HubSpot gave no time; listed rather than dropped
     days_without_change: int | None = Field(
         description="Whole days from last_changed_at to data_as_of, rounded down: 30 means at "
-        "least 30 and less than 31 days."
+        "least 30 and less than 31 days. A deal changed after data_as_of (loaded but not yet "
+        "checked: during a sync, or after one whose check failed) is not listed until a sync "
+        "checks the copy."
     )
 
 

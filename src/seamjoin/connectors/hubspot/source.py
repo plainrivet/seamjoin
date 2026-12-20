@@ -39,32 +39,36 @@ def stages_or_stop(rows: Iterator[dict[str, Any]]) -> Iterator[dict[str, Any]]:
     yield from got
 
 
+def changed(
+    hub: HubSpot, object_type: str, upper_ms: int, since_ms: int | None = None
+) -> DltResource:
+    """Records changed before `upper_ms`, from the cursor or, given `since_ms` (a second read of
+    lost records), from there. The cursor then moves to `upper_ms`: after a second read it is
+    there already, since that read follows a good first load in the same sync."""
+    types = {"id": "text"} | {
+        p: "timestamp" if p in TIMESTAMPS else "text" for p in PROPERTIES[object_type]
+    }
+
+    @dlt.resource(
+        name=f"hubspot_{object_type}",
+        primary_key="id",
+        write_disposition="merge",
+        columns=columns(types),
+    )
+    def read() -> Iterator[Any]:
+        state = dlt.current.resource_state()
+        lower = int(state.get("cursor_ms", 0)) if since_ms is None else since_ms
+        yield from with_table(hub.changed(object_type, lower, upper_ms))
+        # dlt saves resource state only when the whole extract finishes and ships it in the
+        # same load package; a crash before that keeps the old cursor, and sync.run loads an
+        # interrupted package before extracting again.
+        state["cursor_ms"] = upper_ms
+
+    return read
+
+
 def resources(hub: HubSpot, upper_ms: int) -> list[DltResource]:
     """`upper_ms` is fixed for the whole sync; the cursor moves to it only after a good load."""
-
-    def changed(object_type: str) -> DltResource:
-        types = {"id": "text"} | {
-            p: "timestamp" if p in TIMESTAMPS else "text" for p in PROPERTIES[object_type]
-        }
-
-        @dlt.resource(
-            name=f"hubspot_{object_type}",
-            primary_key="id",
-            write_disposition="merge",
-            columns=columns(types),
-        )
-        def read() -> Iterator[Any]:
-            state = dlt.current.resource_state()
-            yield from with_table(
-                hub.changed(object_type, int(state.get("cursor_ms", 0)), upper_ms)
-            )
-            # dlt saves resource state only when the whole extract finishes and ships it in the
-            # same load package; a crash before that keeps the old cursor, and sync.run loads an
-            # interrupted package before extracting again.
-            state["cursor_ms"] = upper_ms
-
-        return read
-
     owners = dlt.resource(
         with_table(hub.owners()),
         name="hubspot_owners",
@@ -87,4 +91,10 @@ def resources(hub: HubSpot, upper_ms: int) -> list[DltResource]:
             }
         ),
     )
-    return [changed("contacts"), changed("deals"), owners, stages]
+    return [changed(hub, "contacts", upper_ms), changed(hub, "deals", upper_ms), owners, stages]
+
+
+def reread(hub: HubSpot, since_ms: dict[str, int], upper_ms: int) -> list[DltResource]:
+    """Per object, everything changed from `since_ms` (the earliest lost record) to the bound:
+    reconciliation found records the incremental read had passed."""
+    return [changed(hub, o, upper_ms, since) for o, since in since_ms.items()]

@@ -1,5 +1,8 @@
-"""Service schema `meta`: one row per object per sync, written by reconciliation, or by the sync
-when it failed before reconciling (`error` set). Its schema only gains columns."""
+"""Service schema `meta`: one row per object per check, written by reconciliation (a sync that
+reads lost records again checks twice: two rows per object), or by the sync when it failed
+before its last check (`error` set). A sync refused because another was running writes one row
+with object `sync` (`error` SyncAlreadyRunning), which business.freshness leaves out. Its schema
+only gains columns."""
 
 from dataclasses import dataclass
 from typing import Any
@@ -34,6 +37,7 @@ class Run:
     lost_ids: tuple[str, ...]
     refused_empty_source: bool = False
     error: str | None = None  # the exception's class name when the sync failed before this check
+    lost_since_ms: int | None = None  # the earliest last-modified among lost ids; not stored
 
     @property
     def ok(self) -> bool:

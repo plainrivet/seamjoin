@@ -23,6 +23,7 @@ from typing import Any
 import psycopg2  # type: ignore[import-untyped]
 import pytest
 from mcp import Client
+from testdb import ADMIN_URL, MCP, SYNC, url
 
 from seamjoin import sync
 from seamjoin.config import Config
@@ -37,11 +38,10 @@ from seamjoin.demo.company import (
 )
 from seamjoin.demo.hubspot import HubSpotState, serve
 from seamjoin.mcp import server as srv
-from seamjoin.roles import MCP, SYNC, setup
+from seamjoin.roles import setup
 
 pytestmark = pytest.mark.db
 
-ADMIN_URL = "postgresql://seamjoin:seamjoin_local@127.0.0.1:56432/seamjoin"
 TOKEN = "pat-canary-token-7f3a"
 SYNC_PW, MCP_PW = "canary-sync-pw-7f3a", "canary-mcp-pw-7f3a"
 CANARIES = [
@@ -52,12 +52,8 @@ NOW = datetime(2026, 12, 1, tzinfo=UTC)
 COMPANY = generate(1, NOW)
 
 
-def url(role: str, pw: str, port: int = 56432) -> str:
-    return f"postgresql://{role}:{pw}@127.0.0.1:{port}/seamjoin"
-
-
 @pytest.fixture
-def ready(tmp_path: Path) -> Iterator[tuple[Config, Path, HubSpotState]]:
+def ready(test_database: None, tmp_path: Path) -> Iterator[tuple[Config, Path, HubSpotState]]:
     try:
         admin = psycopg2.connect(ADMIN_URL, connect_timeout=3)
     except psycopg2.OperationalError:
@@ -66,7 +62,7 @@ def ready(tmp_path: Path) -> Iterator[tuple[Config, Path, HubSpotState]]:
         for schema in ("business", "core", "raw", "raw_staging", "meta"):
             cur.execute(f"DROP SCHEMA IF EXISTS {schema} CASCADE")
     admin.commit()
-    setup(admin, SYNC_PW, MCP_PW)
+    setup(admin, SYNC_PW, MCP_PW, sync=SYNC, mcp=MCP)
     admin.close()
     state = HubSpotState.from_company(COMPANY, NOW)
     with serve(state, TOKEN) as base:

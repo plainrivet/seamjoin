@@ -1,7 +1,7 @@
 """The core and business layers and the database roles, against a real Postgres.
 
-The sync runs as seamjoin_sync and the checks read as seamjoin_mcp, both created by
-`seamjoin.roles.setup` here. Oracles: the seed-1 generator (stale deals per manager, open deal ids)
+The sync runs as this session's sync role and the checks read as its MCP role (names from
+tests/testdb.py), both created by `seamjoin.roles.setup` here. Oracles: the seed-1 generator (stale deals per manager, open deal ids)
 and a reference query written directly on raw.
 """
 
@@ -13,20 +13,20 @@ from typing import Any
 import psycopg2  # type: ignore[import-untyped]
 import pytest
 from psycopg2 import errors
+from testdb import ADMIN_URL, MCP, SYNC, url
 
 from seamjoin import layers, sync
 from seamjoin.config import Config
 from seamjoin.connectors.hubspot import HubSpot
 from seamjoin.demo.company import OPEN_STAGES, generate
 from seamjoin.demo.hubspot import HubSpotState, serve
-from seamjoin.roles import MCP, SYNC, setup
+from seamjoin.roles import setup
 
 pytestmark = pytest.mark.db
 
-ADMIN_URL = "postgresql://seamjoin:seamjoin_local@127.0.0.1:56432/seamjoin"
 SYNC_PW, MCP_PW = "sync-test-only", "mcp-test-only"
-SYNC_URL = f"postgresql://{SYNC}:{SYNC_PW}@127.0.0.1:56432/seamjoin"
-MCP_URL = f"postgresql://{MCP}:{MCP_PW}@127.0.0.1:56432/seamjoin"
+SYNC_URL = url(SYNC, SYNC_PW)
+MCP_URL = url(MCP, MCP_PW)
 TOKEN = "test-token"
 NOW = datetime(2026, 12, 1, tzinfo=UTC)
 COMPANY = generate(1, NOW)
@@ -37,8 +37,12 @@ def ms(at: datetime) -> int:
     return int(at.timestamp() * 1000)
 
 
+def setup_roles(admin: Any) -> None:
+    setup(admin, SYNC_PW, MCP_PW, sync=SYNC, mcp=MCP)
+
+
 @pytest.fixture
-def admin() -> Iterator[Any]:
+def admin(test_database: None) -> Iterator[Any]:
     try:
         c = psycopg2.connect(ADMIN_URL, connect_timeout=3)
     except psycopg2.OperationalError:
@@ -51,7 +55,7 @@ def admin() -> Iterator[Any]:
             if cur.fetchone():
                 cur.execute(f"DROP OWNED BY {role}; DROP ROLE {role}")
     c.commit()
-    setup(c, SYNC_PW, MCP_PW)
+    setup_roles(c)
     yield c
     c.close()
 
@@ -70,6 +74,13 @@ def config(admin: Any, state: HubSpotState, tmp_path: Path) -> Iterator[Config]:
 def run(config: Config, at: datetime = SYNC_AT) -> None:
     hub = HubSpot(config, search_interval_s=0, backoff_factor=0.01)
     assert all(r.ok for r in sync.run(config, now_ms=ms(at), hub=hub))
+
+
+def blind(hub: HubSpot, record_id: str) -> HubSpot:
+    """Search never returns this record (one that reaches search late): no read repairs it."""
+    read = hub.changed
+    hub.changed = lambda *a: (r for r in read(*a) if r["id"] != record_id)  # type: ignore[method-assign]
+    return hub
 
 
 def rows(url: str, query: str, *args: Any) -> list[tuple[Any, ...]]:
@@ -140,13 +151,12 @@ def test_freshness_is_the_latest_run(config: Config) -> None:
 
 def test_freshness_shows_a_failed_reconciliation(config: Config, admin: Any) -> None:
     run(config)
+    deal = min(d.id for d in COMPANY.deals if not d.archived)
     with admin.cursor() as cur:
-        cur.execute(
-            "DELETE FROM raw.hubspot_deals WHERE id = (SELECT min(id) FROM raw.hubspot_deals)"
-        )
+        cur.execute("DELETE FROM raw.hubspot_deals WHERE id = %s", (deal,))
     admin.commit()
-    hub = HubSpot(config, search_interval_s=0, backoff_factor=0.01)
-    sync.run(config, now_ms=ms(SYNC_AT), hub=hub)  # nothing changed: the gap stays
+    hub = blind(HubSpot(config, search_interval_s=0, backoff_factor=0.01), deal)
+    sync.run(config, now_ms=ms(SYNC_AT), hub=hub)  # read again, still not found: the gap stays
     assert rows(MCP_URL, "SELECT object, ok, lost FROM business.freshness") == [
         ("contacts", True, 0),
         ("deals", False, 1),
@@ -171,7 +181,7 @@ DENIED = [
     "SELECT 1 FROM meta.sync_runs",
     "DELETE FROM business.open_deals",
     "CREATE VIEW business.x AS SELECT 1",
-    "SET ROLE seamjoin_sync",
+    f"SET ROLE {SYNC}",
     # read-only mode off: the rights still refuse the write
     "SET default_transaction_read_only = off; DELETE FROM business.open_deals",
     "SET default_transaction_read_only = off; INSERT INTO meta.sync_runs (source) VALUES ('x')",
@@ -185,6 +195,14 @@ def test_mcp_role_cannot(config: Config, statement: str) -> None:
     run(config, SYNC_AT + timedelta(hours=1))  # views rebuilt: grants must survive
     with pytest.raises((errors.InsufficientPrivilege, errors.ObjectNotInPrerequisiteState)):
         rows(MCP_URL, statement)
+
+
+def test_mcp_role_cannot_take_the_sync_lock(config: Config) -> None:
+    # It could hold off every sync with it. That the sync uses this table lock, not an advisory
+    # one, is pinned by the two-syncs test in test_hubspot_connector.py (pg_locks).
+    run(config)
+    with pytest.raises(errors.InsufficientPrivilege, match="permission denied for schema meta"):
+        rows(MCP_URL, f"LOCK TABLE {sync.LOCK} IN EXCLUSIVE MODE NOWAIT")
 
 
 def test_mcp_role_reads_business_with_a_time_limit(config: Config) -> None:
@@ -245,7 +263,7 @@ def test_setup_takes_over_a_schema_made_earlier(admin: Any) -> None:
             "DROP SCHEMA core; CREATE SCHEMA core"
         )  # owned by the admin, as after a manual attempt
     admin.commit()
-    setup(admin, SYNC_PW, MCP_PW)
+    setup_roles(admin)
     assert rows(
         ADMIN_URL, "SELECT nspowner::regrole::text FROM pg_namespace WHERE nspname = 'core'"
     ) == [(SYNC,)]
@@ -255,7 +273,7 @@ def test_setup_strips_rights_from_a_role_made_earlier(admin: Any) -> None:
     with admin.cursor() as cur:
         cur.execute(f"ALTER ROLE {SYNC} CREATEDB CREATEROLE")
     admin.commit()
-    setup(admin, SYNC_PW, MCP_PW)
+    setup_roles(admin)
     got = rows(
         ADMIN_URL, "SELECT rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname = %s", SYNC
     )

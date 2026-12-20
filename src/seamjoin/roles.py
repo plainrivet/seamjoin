@@ -26,9 +26,12 @@ SCHEMAS = ("raw", "raw_staging", "meta", "core", "business")
 MCP_STATEMENT_TIMEOUT = "5s"  # an estimate: the query on the demo data runs in milliseconds
 
 
-def setup(admin: Any, sync_password: str, mcp_password: str) -> None:
+def setup(
+    admin: Any, sync_password: str, mcp_password: str, *, sync: str = SYNC, mcp: str = MCP
+) -> None:
+    """`sync` and `mcp` name the roles; other names only for tests, which run one pair each."""
     with admin.cursor() as cur:
-        for role, password in ((SYNC, sync_password), (MCP, mcp_password)):
+        for role, password in ((sync, sync_password), (mcp, mcp_password)):
             cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (role,))
             verb = "ALTER" if cur.fetchone() else "CREATE"
             cur.execute(
@@ -40,18 +43,18 @@ def setup(admin: Any, sync_password: str, mcp_password: str) -> None:
             cur.execute(sql.SQL("CREATE SCHEMA IF NOT EXISTS {}").format(sql.Identifier(schema)))
             cur.execute(
                 sql.SQL("ALTER SCHEMA {} OWNER TO {}").format(
-                    sql.Identifier(schema), sql.Identifier(SYNC)
+                    sql.Identifier(schema), sql.Identifier(sync)
                 )
             )
-        cur.execute(sql.SQL("GRANT USAGE ON SCHEMA business TO {}").format(sql.Identifier(MCP)))
+        cur.execute(sql.SQL("GRANT USAGE ON SCHEMA business TO {}").format(sql.Identifier(mcp)))
         cur.execute(
             sql.SQL(
                 "ALTER DEFAULT PRIVILEGES FOR ROLE {} IN SCHEMA business GRANT SELECT ON TABLES TO {}"
-            ).format(sql.Identifier(SYNC), sql.Identifier(MCP))
+            ).format(sql.Identifier(sync), sql.Identifier(mcp))
         )
         cur.execute(
             sql.SQL("ALTER ROLE {} SET statement_timeout = {}").format(
-                sql.Identifier(MCP), sql.Literal(MCP_STATEMENT_TIMEOUT)
+                sql.Identifier(mcp), sql.Literal(MCP_STATEMENT_TIMEOUT)
             )
         )
     admin.commit()

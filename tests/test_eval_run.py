@@ -1,6 +1,8 @@
 """The paid eval run: every case of evals/cases.json, `runs` times, on the model the file names.
 
-Run: `uv run pytest -m eval -s tests/test_eval_run.py` (Postgres up, ANTHROPIC_API_KEY in .env).
+Run: `SEAMJOIN_RUN_EVAL=1 uv run pytest -m eval -s tests/test_eval_run.py` (Postgres up, ANTHROPIC_API_KEY
+in .env). Without SEAMJOIN_RUN_EVAL=1 it skips even when selected: a marker expression such as
+`-m 'not live'` replaces the default one and would select this test.
 Writes evals/results/<time>-<model>.json (every run: checks, calls, answer, tokens) and .md (the
 table, made from that json). Calls the Claude API: costs money, deselected by default.
 """
@@ -26,6 +28,8 @@ RESULTS = Path(__file__).parents[1] / "evals" / "results"
 
 
 def api_key() -> str:
+    if os.environ.get("SEAMJOIN_RUN_EVAL") != "1":
+        pytest.skip("paid: set SEAMJOIN_RUN_EVAL=1 to run")
     key = os.environ.get("ANTHROPIC_API_KEY")
     env = Path(__file__).parents[1] / ".env"
     if not key and env.exists():

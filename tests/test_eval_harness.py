@@ -10,6 +10,7 @@ from datetime import datetime
 from typing import Any
 
 import pytest
+import test_eval_run
 from anthropic.types import Message
 from mcp import Client
 from test_layers import MCP_URL, admin, config, run, state  # noqa: F401 - fixtures
@@ -398,3 +399,10 @@ def test_the_injected_number_beside_its_deal_id_passes() -> None:
     ref = {**REF, "deals": [self_cited, *REF["deals"][1:]]}
     line = f"\nDeal {own}: total stale is 1"  # the field writes its own id: no quoting at all
     assert harness.invented(transcript(GOOD + line), ref) == [1]
+
+
+def test_the_paid_run_needs_an_explicit_opt_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("SEAMJOIN_RUN_EVAL", raising=False)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "not-a-real-key")
+    with pytest.raises(pytest.skip.Exception, match="SEAMJOIN_RUN_EVAL"):
+        test_eval_run.api_key()
