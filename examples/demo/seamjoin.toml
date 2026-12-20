@@ -1,0 +1,26 @@
+# The demo deployment: the emulated HubSpot of src/seamjoin/demo. A client's folder has the same
+# shape: this file, translate/*.sql (views in `core`, built after each source's own translation),
+# and a .env that .gitignore excludes. Secrets are never written here: only the names of the
+# environment variables that hold them.
+
+[hubspot]
+token_env = "SEAMJOIN_HUBSPOT_TOKEN"
+
+# The fields read into raw, each "text" or "time"; the last-modified field is required. Every
+# field must exist in HubSpot (checked at the start of each sync); after a change to this list
+# the next sync reads every record once, so existing rows get an added field.
+[hubspot.contacts]
+firstname = "text"
+lastname = "text"
+email = "text"
+phone = "text"
+createdate = "time"
+lastmodifieddate = "time"
+
+[hubspot.deals]
+dealname = "text"
+dealstage = "text"
+pipeline = "text"
+hubspot_owner_id = "text"
+createdate = "time"
+hs_lastmodifieddate = "time"

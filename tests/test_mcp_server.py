@@ -101,12 +101,12 @@ def test_no_sync_yet_is_a_plain_error(
     config: Config, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     # The first sync failed: the layers were never built.
-    from seamjoin import sync
+    from seamjoin.connectors import hubspot
 
     def broken(*_: Any) -> None:
         raise RuntimeError("source unreachable")
 
-    monkeypatch.setattr(sync, "resources", broken)
+    monkeypatch.setattr(hubspot, "resources", broken)
     with pytest.raises(RuntimeError):
         run(config)
     with caplog.at_level(logging.INFO, logger="seamjoin.audit"):
@@ -215,12 +215,12 @@ def test_a_sync_that_failed_before_its_check_warns(
     config: Config, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run(config)
-    from seamjoin import sync
+    from seamjoin.connectors import hubspot
 
     def broken(*_: Any) -> None:
         raise RuntimeError("source unreachable")
 
-    monkeypatch.setattr(sync, "resources", broken)
+    monkeypatch.setattr(hubspot, "resources", broken)
     with pytest.raises(RuntimeError):
         run(config, SYNC_AT + timedelta(hours=1))
     a = call().structured_content
@@ -384,12 +384,12 @@ def test_days_without_change_is_never_negative_after_a_failed_sync(
     deal = min(stale(1))
     state.set_now(NOW + timedelta(days=2))
     state.update("deals", deal, dealname="Moved")
-    from seamjoin import sync
+    from seamjoin.connectors import hubspot
 
     def broken(*_: Any) -> None:
         raise RuntimeError("check failed")
 
-    monkeypatch.setattr(sync, "reconcile", broken)
+    monkeypatch.setattr(hubspot, "reconcile", broken)
     with pytest.raises(RuntimeError):
         run(config, SYNC_AT + timedelta(days=2, hours=1))
     a = call(days=1).structured_content

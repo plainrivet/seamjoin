@@ -10,9 +10,7 @@ from typing import Any
 import dlt
 from dlt.sources import DltResource
 
-from seamjoin.connectors.hubspot.api import PROPERTIES, HubSpot, SyncError
-
-TIMESTAMPS = {"createdate", "lastmodifieddate", "hs_lastmodifieddate"}
+from seamjoin.connectors.hubspot.api import HubSpot, SyncError
 
 
 def columns(types: dict[str, str]) -> Any:
@@ -43,10 +41,10 @@ def changed(
     hub: HubSpot, object_type: str, upper_ms: int, since_ms: int | None = None
 ) -> DltResource:
     """Records changed before `upper_ms`, from the cursor or, given `since_ms` (a second read of
-    lost records), from there. The cursor then moves to `upper_ms`: after a second read it is
+    lost records), from there; every record when the configured fields changed. The cursor then moves to `upper_ms`: after a second read it is
     there already, since that read follows a good first load in the same sync."""
     types = {"id": "text"} | {
-        p: "timestamp" if p in TIMESTAMPS else "text" for p in PROPERTIES[object_type]
+        p: "timestamp" if kind == "time" else "text" for p, kind in hub.fields[object_type].items()
     }
 
     @dlt.resource(
@@ -57,12 +55,21 @@ def changed(
     )
     def read() -> Iterator[Any]:
         state = dlt.current.resource_state()
-        lower = int(state.get("cursor_ms", 0)) if since_ms is None else since_ms
+        fields = [[name, kind] for name, kind in hub.fields[object_type].items()]
+        if since_ms is not None:
+            lower = since_ms
+        elif state.get("fields") != fields:
+            # The configured fields or their types differ from the last read's (or a state from before this
+            # was kept): read every record once, so existing rows get an added field too.
+            lower = 0
+        else:
+            lower = int(state.get("cursor_ms", 0))
         yield from with_table(hub.changed(object_type, lower, upper_ms))
         # dlt saves resource state only when the whole extract finishes and ships it in the
         # same load package; a crash before that keeps the old cursor, and sync.run loads an
         # interrupted package before extracting again.
         state["cursor_ms"] = upper_ms
+        state["fields"] = fields
 
     return read
 

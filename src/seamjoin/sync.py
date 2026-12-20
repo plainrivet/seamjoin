@@ -1,21 +1,21 @@
-"""One sync: load changes into `raw` with dlt, reconcile ids, read lost records once more and
-reconcile again, rebuild `core` and `business`. One sync at a time: a second one refuses.
+"""One sync: per configured connector, load changes into `raw` with dlt and check the copy;
+then rebuild `core` and `business`. One sync at a time: a second one refuses.
 
-Run: python -m seamjoin.sync
+Run: seamjoin sync --deployment <folder>   (or python -m seamjoin.sync with SEAMJOIN_DEPLOYMENT)
 """
 
 import os
 import sys
 import time
+from contextlib import closing
 from typing import Any
 
 import dlt
 import psycopg2  # type: ignore[import-untyped]  # no stubs: not downloading types-psycopg2
 
 from seamjoin import layers
-from seamjoin.config import Config, load
-from seamjoin.connectors.hubspot import HubSpot, reconcile, reread, resources
-from seamjoin.connectors.hubspot.reconcile import OBJECTS
+from seamjoin.config import Config, add_env_file, load
+from seamjoin.connectors import configured
 from seamjoin.meta import Run, ensure_schema, record
 
 # HubSpot says new and changed records may take "a few moments" to reach search; the upper
@@ -32,8 +32,12 @@ class SyncAlreadyRunning(Exception):
     """Another sync holds the lock (an overlapping cron run): this one did not start."""
 
 
-def run(config: Config, *, now_ms: int | None = None, hub: HubSpot | None = None) -> list[Run]:
-    hub = hub or HubSpot(config)
+def run(config: Config, *, now_ms: int | None = None, **clients: Any) -> list[Run]:
+    """`clients`: ready clients a connector uses instead of building its own (tests); each
+    connector names the keyword it reads."""
+    connectors = configured(config.settings)
+    for connector in connectors:  # a configuration error stops the sync before meta is written
+        connector.check(config)
     upper_ms = (now_ms if now_ms is not None else int(time.time() * 1000)) - SEARCH_LAG_MS
     options: dict[str, Any] = (
         {"pipelines_dir": config.pipelines_dir} if config.pipelines_dir else {}
@@ -42,52 +46,56 @@ def run(config: Config, *, now_ms: int | None = None, hub: HubSpot | None = None
         guard = _lock(config.db_url)  # before dlt: two syncs would share its working folder
     except SyncAlreadyRunning as e:
         # Kept in meta, out of freshness: the running sync's rows say what raw holds.
-        _record_failure(config, upper_ms, type(e).__name__, objects=(REFUSED,))
+        _record_failure(config, upper_ms, type(e).__name__, {"seamjoin": (REFUSED,)})
         raise
     except Exception as e:
-        _record_failure(config, upper_ms, type(e).__name__)
+        _record_failure(config, upper_ms, type(e).__name__, {c.NAME: c.OBJECTS for c in connectors})
         raise
-    checked = False
+    runs: list[Run] = []
+    failed: Exception | None = None
     try:
-        pipeline = dlt.pipeline(
-            pipeline_name="seamjoin_hubspot",
-            destination=dlt.destinations.postgres(credentials=config.db_url),
-            dataset_name="raw",
-            **options,
-        )
-        # A load interrupted earlier (kill, crash) leaves a package that dlt would load INSTEAD
-        # of extracting anything new; load it first, then extract.
-        if pipeline.has_pending_data:
-            pipeline.run()
-        pipeline.run(resources(hub, upper_ms))
-        _delete_loaded_files(pipeline)
-        conn: Any = psycopg2.connect(config.db_url)
-        try:
-            runs = reconcile(hub, conn, upper_ms)
-            # The cursor is already past lost records: no later sync would read them until they
-            # change again. Read them once more now; what is still lost stays reported. Cost: a
-            # record search never returns makes every later sync re-read from its last-modified
-            # time. The second check covers every object, not only those with lost records.
-            since = {r.object: r.lost_since_ms for r in runs if r.lost_since_ms is not None}
-            if since:
-                pipeline.run(reread(hub, since, upper_ms))
-                _delete_loaded_files(pipeline)
-                runs = reconcile(hub, conn, upper_ms)
-            checked = True
-            layers.build(conn)
-            return runs
-        finally:
-            conn.close()
-    except Exception as e:
-        # Up to the sync's last check, a failure is recorded as one before the check. After it,
-        # meta already says what raw holds, and a failed layer rebuild keeps the old views, which
-        # read raw live: such a failure leaves only the exit code (on the very first sync there
-        # are no views yet, and the tool says no sync has finished).
-        if not checked:
-            _record_failure(config, upper_ms, type(e).__name__)
-        raise
+        for connector in connectors:
+            # A connector's failure is recorded as one before its check, for its objects only;
+            # the next connector still runs, and the sync then raises the first failure.
+            try:
+                load = _loader(connector.NAME, config, options)
+                with closing(psycopg2.connect(config.db_url)) as conn:
+                    runs += connector.sync(config, load, conn, upper_ms, clients)
+            except Exception as e:  # noqa: BLE001 - recorded; the first is raised below
+                _record_failure(
+                    config, upper_ms, type(e).__name__, {connector.NAME: connector.OBJECTS}
+                )
+                failed = failed or e
+        if failed:
+            raise failed
+        # After every check, meta already says what raw holds, and a failed layer rebuild keeps
+        # the old views, which read raw live: such a failure leaves only the exit code (on the
+        # very first sync there are no views yet, and the tool says no sync has finished).
+        with closing(psycopg2.connect(config.db_url)) as conn:
+            layers.build(conn, layers.sql_texts(config))
+        return runs
     finally:
         guard.close()
+
+
+def _loader(name: str, config: Config, options: dict[str, Any]) -> Any:
+    """Runs dlt resources into `raw`, one dlt pipeline per connector. A load interrupted earlier
+    (kill, crash) leaves a package that dlt would load INSTEAD of extracting anything new; it is
+    loaded first, then the new resources."""
+    pipeline = dlt.pipeline(
+        pipeline_name=f"seamjoin_{name}",
+        destination=dlt.destinations.postgres(credentials=config.db_url),
+        dataset_name="raw",
+        **options,
+    )
+    if pipeline.has_pending_data:
+        pipeline.run()
+
+    def load(resources: list[Any]) -> None:
+        pipeline.run(resources)
+        _delete_loaded_files(pipeline)
+
+    return load
 
 
 def _lock(db_url: str) -> Any:
@@ -133,17 +141,19 @@ def _delete_loaded_files(pipeline: Any) -> None:
 
 
 def _record_failure(
-    config: Config, upper_ms: int, error: str, objects: tuple[str, ...] = OBJECTS
+    config: Config, upper_ms: int, error: str, objects: dict[str, tuple[str, ...]]
 ) -> None:
     """raw may already hold rows newer than the last check: say so in meta, so the answers warn.
-    Best effort: when the database itself is down, there is nowhere to write."""
+    `objects`: per source, the objects to mark. Best effort: when the database itself is down,
+    there is nowhere to write."""
     try:
         conn: Any = psycopg2.connect(config.db_url, connect_timeout=5)
     except psycopg2.Error:
         return
     try:
-        for obj in objects:
-            record(conn, Run("hubspot", obj, upper_ms, 0, 0, 0, (), error=error))
+        for source, names in objects.items():
+            for obj in names:
+                record(conn, Run(source, obj, upper_ms, 0, 0, 0, (), error=error))
         conn.commit()
     except psycopg2.Error:
         conn.rollback()
@@ -152,6 +162,7 @@ def _record_failure(
 
 
 def main() -> int:
+    add_env_file(os.environ)
     runs = run(load(os.environ))
     for r in runs:
         print(f"{r.source} {r.object}: source {r.source_count}, raw {r.raw_count}, "

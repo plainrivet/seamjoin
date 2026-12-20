@@ -12,6 +12,7 @@ from typing import Any
 
 import psycopg2  # type: ignore[import-untyped]
 import pytest
+from deployment import DEMO, demo_config
 from psycopg2 import errors
 from testdb import ADMIN_URL, MCP, SYNC, url
 
@@ -68,7 +69,7 @@ def state() -> HubSpotState:
 @pytest.fixture
 def config(admin: Any, state: HubSpotState, tmp_path: Path) -> Iterator[Config]:
     with serve(state, TOKEN) as base:
-        yield Config(SYNC_URL, TOKEN, base, str(tmp_path / "dlt"))
+        yield demo_config(SYNC_URL, TOKEN, base, str(tmp_path / "dlt"))
 
 
 def run(config: Config, at: datetime = SYNC_AT) -> None:
@@ -293,7 +294,7 @@ def test_unchanged_layers_do_not_wait_for_an_open_reader(config: Config) -> None
     try:
         with c.cursor() as cur:
             cur.execute("SET lock_timeout = '1s'")
-        assert layers.build(c) is False
+        assert layers.build(c, layers.sql_texts(config)) is False
     finally:
         c.close()
         reader.close()
@@ -302,7 +303,7 @@ def test_unchanged_layers_do_not_wait_for_an_open_reader(config: Config) -> None
 def test_a_failed_rebuild_keeps_the_old_views(config: Config) -> None:
     run(config)
     before = rows(MCP_URL, "SELECT count(*) FROM business.open_deals")
-    broken = {**layers.sql_texts(), "business": "CREATE VIEW business.x AS SELECT nope;"}
+    broken = {**layers.sql_texts(config), "business": "CREATE VIEW business.x AS SELECT nope;"}
     c = psycopg2.connect(SYNC_URL)
     try:
         with pytest.raises(errors.UndefinedColumn):
@@ -315,7 +316,7 @@ def test_a_failed_rebuild_keeps_the_old_views(config: Config) -> None:
 def test_a_rebuild_waits_for_readers_only_so_long(config: Config, monkeypatch: Any) -> None:
     run(config)
     monkeypatch.setattr(layers, "LOCK_TIMEOUT", "1s")
-    changed = {**layers.sql_texts()}
+    changed = {**layers.sql_texts(config)}
     changed["business"] += "\n-- a new version\n"
     reader, c = open_reader(), psycopg2.connect(SYNC_URL)
     try:
@@ -324,3 +325,95 @@ def test_a_rebuild_waits_for_readers_only_so_long(config: Config, monkeypatch: A
     finally:
         c.close()
         reader.close()
+
+
+VIEWDEFS = """
+SELECT schemaname, viewname,
+       pg_get_viewdef(format('%%I.%%I', schemaname, viewname)::regclass, true)
+FROM pg_views WHERE schemaname IN ('core', 'business') ORDER BY 1, 2
+"""
+BEFORE = Path(__file__).parent / "data" / "layers_before"  # core.sql and business.sql as they
+# were before the deployment folder: one package file per schema, no connector or folder SQL
+
+
+def test_the_demo_folder_builds_the_views_the_package_built_before(config: Config) -> None:
+    run(config)
+    now = rows(SYNC_URL, VIEWDEFS)
+    before = {s: (BEFORE / f"{s}.sql").read_text() for s in ("core", "business")}
+    c = psycopg2.connect(SYNC_URL)
+    try:
+        assert layers.build(c, before) is True
+    finally:
+        c.close()
+    assert len(now) == 5 and rows(SYNC_URL, VIEWDEFS) == now
+
+
+def test_an_edited_file_in_the_folder_rebuilds_the_views(config: Config, tmp_path: Path) -> None:
+    import shutil
+    from dataclasses import replace
+
+    folder = tmp_path / "deployment"
+    shutil.copytree(DEMO, folder)
+    (folder / "translate").mkdir()
+    view = folder / "translate" / "people_count.sql"
+    view.write_text("CREATE VIEW core.people_count AS SELECT count(*) AS n FROM core.people;")
+    mine = replace(config, deployment=folder)
+    run(mine)
+    assert rows(SYNC_URL, "SELECT n FROM core.people_count") == [(len(COMPANY.contacts),)]
+    view.write_text("CREATE VIEW core.people_count AS SELECT count(*) AS people FROM core.people;")
+    run(mine, SYNC_AT + timedelta(hours=1))
+    assert rows(SYNC_URL, "SELECT people FROM core.people_count") == [(len(COMPANY.contacts),)]
+
+
+def test_status_shows_each_source_the_refusal_and_what_is_not_stored(
+    config: Config, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from seamjoin import cli
+
+    assert cli.status(SYNC_URL) == 1
+    assert capsys.readouterr().out == "No sync has run yet.\n"
+    run(config)
+    sync._record_failure(config, ms(SYNC_AT), "SyncAlreadyRunning", {"seamjoin": (sync.REFUSED,)})
+    assert cli.status(SYNC_URL) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert [line.split(": data as of ")[0] for line in out[:2]] == [
+        "hubspot contacts",
+        "hubspot deals",
+    ]
+    assert all(line.endswith(": ok") for line in out[:2]) and len(out) == 4
+    assert out[2].startswith("Latest refused sync (another was running): ")
+    assert out[3] == cli.NOT_STORED
+    sync._record_failure(config, ms(SYNC_AT), "PipelineStepFailed", {"hubspot": ("deals",)})
+    assert cli.status(SYNC_URL) == 1
+    assert "failed before its check (PipelineStepFailed)" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("sql", "named"),
+    [
+        ("CREATE VIEW business.mine AS SELECT 1 AS one;", "business.mine"),
+        ("CREATE TABLE core.mine (one int);", "core.mine"),
+        ("CREATE VIEW raw.mine AS SELECT 1 AS one;", "raw.mine"),
+    ],
+)
+def test_translate_sql_may_create_views_in_core_only(
+    config: Config, tmp_path: Path, sql: str, named: str
+) -> None:
+    import shutil
+    from dataclasses import replace
+
+    from seamjoin.config import ConfigError
+
+    run(config)
+    before = rows(SYNC_URL, VIEWDEFS)
+    folder = tmp_path / "deployment"
+    shutil.copytree(DEMO, folder)
+    (folder / "translate").mkdir()
+    (folder / "translate" / "mine.sql").write_text(sql)
+    c = psycopg2.connect(SYNC_URL)
+    try:
+        with pytest.raises(ConfigError, match=rf"translate/mine\.sql .*'{named}'"):
+            layers.build(c, layers.sql_texts(replace(config, deployment=folder)))
+    finally:
+        c.close()
+    assert rows(SYNC_URL, VIEWDEFS) == before  # the old views stay

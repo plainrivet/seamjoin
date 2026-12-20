@@ -1,7 +1,47 @@
-"""HubSpot connector: dlt resources for `raw` and a separate reconciliation."""
+"""HubSpot connector: dlt resources for `raw`, a separate reconciliation, and `core.sql`, the
+translation of HubSpot's words. Its settings are the [hubspot] section of seamjoin.toml."""
 
-from seamjoin.connectors.hubspot.api import HubSpot, SyncError
+from collections.abc import Callable, Mapping
+from typing import Any
+
+from seamjoin.config import Config
+from seamjoin.connectors.hubspot.api import OBJECTS, HubSpot, SyncError, settings
 from seamjoin.connectors.hubspot.reconcile import reconcile
 from seamjoin.connectors.hubspot.source import reread, resources
+from seamjoin.meta import Run
 
-__all__ = ["HubSpot", "SyncError", "reconcile", "reread", "resources"]
+__all__ = [
+    "NAME", "OBJECTS", "HubSpot", "SyncError", "check", "reconcile", "reread", "resources", "sync",
+]  # fmt: skip
+
+NAME = "hubspot"
+
+
+def check(config: Config) -> None:
+    """The [hubspot] settings and the token's variable; ConfigError names what is wrong."""
+    settings(config)
+
+
+def sync(
+    config: Config,
+    load: Callable[[list[Any]], None],
+    conn: Any,
+    upper_ms: int,
+    clients: Mapping[str, Any],
+) -> list[Run]:
+    """Load changes, reconcile, read lost records once more and reconcile again; returns the
+    runs of the last check. `load` runs dlt resources into `raw`; `clients["hub"]`, when given,
+    is used instead of a HubSpot built from config (tests set paging and pacing)."""
+    hub = clients.get("hub") or HubSpot(config)
+    hub.check_fields()
+    load(resources(hub, upper_ms))
+    runs = reconcile(hub, conn, upper_ms)
+    # The cursor is already past lost records: no later sync would read them until they change
+    # again. Read them once more now; what is still lost stays reported. Cost: a record search
+    # never returns makes every later sync re-read from its last-modified time. The second
+    # check covers every object, not only those with lost records.
+    since = {r.object: r.lost_since_ms for r in runs if r.lost_since_ms is not None}
+    if since:
+        load(reread(hub, since, upper_ms))
+        runs = reconcile(hub, conn, upper_ms)
+    return runs

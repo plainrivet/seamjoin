@@ -19,6 +19,7 @@ Sources (read 2026-12-19):
 - Versioning, https://developers.hubspot.com/docs/developer-tooling/platform/versioning :
   date-based paths since 2026-03-30; the current version is 2026-09.
 - Response shapes were observed on a live test account on 2026-12-19 (shapes only, no values).
+  The property list (`list_properties`): path and shape checked live on 2026-12-20.
 
 Notes are not emulated in this step: the first question does not need them and the scope the
 notes endpoint requires was not verified.
@@ -502,6 +503,16 @@ def list_owners(state: HubSpotState, query: dict[str, list[str]], link_base: str
     return out
 
 
+def list_properties(state: HubSpotState, object_type: str) -> dict[str, Any]:
+    """The object's property list. Path and shape checked against live HubSpot on 2026-12-20 (200,
+    `results` of items with `name`); live items carry more keys, seamjoin reads only `name`. A
+    dropped property is gone."""
+    names = sorted(state.schema[object_type])  # the handler holds state.lock
+    return {
+        "results": [{"name": n, "type": "datetime" if n in DATE_PROPS else "string"} for n in names]
+    }
+
+
 def route(
     state: HubSpotState, method: str, path: str, query: dict[str, list[str]], body: bytes, base: str
 ) -> dict[str, Any]:
@@ -527,6 +538,8 @@ def route(
             return list_owners(state, query, link_base)
         if parts == ["crm", "pipelines", API_VERSION, "deals"]:
             return {"results": state.pipelines}
+        if len(parts) == 4 and parts[:3] == ["crm", "properties", API_VERSION]:
+            return list_properties(state, _object_type(parts[3]))
     raise ApiError(404, f"No route for {method} {path}")
 
 

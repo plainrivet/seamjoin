@@ -1,4 +1,7 @@
-"""MCP server over stdio for Claude Desktop. Run: python -m seamjoin.mcp.server
+"""MCP server over stdio for Claude Desktop. Run: seamjoin serve --deployment <folder>, or
+python -m seamjoin.mcp.server with SEAMJOIN_DEPLOYMENT set: the person installing it sets the
+variable (or the flag) in Claude Desktop's config.
+Variables missing from the environment are read from the folder's .env.
 
 One tool, `stale_deals`. It reads only the views of `business` with the seamjoin_mcp role
 (SEAMJOIN_MCP_DB_URL); the role, not this code, decides what is readable. Each
@@ -27,6 +30,8 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field
+
+from seamjoin.config import ConfigError, add_env_file
 
 NO_SYNC = "No sync has finished yet, so there is no data. Run the sync first."
 TEXT_LIMIT = 200  # characters per text field: a deal name or a person's name, not a document
@@ -238,6 +243,11 @@ def stale_deals(
 
 
 def main() -> None:
+    try:
+        add_env_file(os.environ)
+    except ConfigError as e:  # no folder, or a bad .env: one line, no traceback
+        print(f"seamjoin: {e}", file=sys.stderr)
+        raise SystemExit(2) from None
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(asctime)s %(message)s")
     server.run("stdio")
 

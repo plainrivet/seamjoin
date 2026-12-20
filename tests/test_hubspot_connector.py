@@ -12,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -19,12 +20,13 @@ from typing import Any
 
 import psycopg2  # type: ignore[import-untyped]
 import pytest
+from deployment import DEMO, demo_config
 from testdb import ADMIN_URL
 
 from seamjoin import sync
 from seamjoin.config import Config
+from seamjoin.connectors import hubspot
 from seamjoin.connectors.hubspot import HubSpot, reconcile
-from seamjoin.connectors.hubspot.api import PROPERTIES
 from seamjoin.demo.company import ARCHIVED_DEAL_ID, generate
 from seamjoin.demo.hubspot import HubSpotState, serve
 from seamjoin.meta import Run
@@ -37,6 +39,7 @@ COMPANY = generate(1, datetime(2026, 12, 1, tzinfo=UTC))
 SYNC_AT = datetime(2026, 12, 2, tzinfo=UTC)
 SYNC_MS = int(SYNC_AT.timestamp() * 1000)
 ANCHOR = SYNC_AT - timedelta(days=1)
+PROPERTIES = tomllib.loads((DEMO / "seamjoin.toml").read_text())["hubspot"]  # fields per object
 
 
 TABLES = ("hubspot_contacts", "hubspot_deals", "hubspot_owners", "hubspot_deal_stages")
@@ -82,12 +85,7 @@ def state() -> HubSpotState:
 @pytest.fixture
 def config(state: HubSpotState, tmp_path: Path) -> Iterator[Config]:
     with serve(state, TOKEN) as base:
-        yield Config(
-            db_url=DB_URL,
-            hubspot_token=TOKEN,
-            hubspot_base_url=base,
-            pipelines_dir=str(tmp_path / "dlt"),
-        )
+        yield demo_config(DB_URL, TOKEN, base, str(tmp_path / "dlt"))
 
 
 def client(config: Config, page: int = 200) -> HubSpot:
@@ -241,8 +239,7 @@ def test_archived_and_deleted_leave_raw(conn: Any, state: HubSpotState, config: 
 def test_missing_field_stops_the_sync_naming_it(
     conn: Any, state: HubSpotState, config: Config
 ) -> None:
-    # Caught on the first changed record that lacks the field: a sync with no changes reads
-    # no records and keeps the copy it has.
+    # Caught against HubSpot's property list before anything is read.
     state.drop_property("deals", "dealstage")
     with pytest.raises(Exception) as caught:
         run(config)
@@ -401,8 +398,9 @@ def test_kill_9_mid_sync_then_rerun(conn: Any, state: HubSpotState, config: Conf
         **os.environ,
         "SEAMJOIN_DB_URL": DB_URL,
         "SEAMJOIN_HUBSPOT_TOKEN": TOKEN,
-        "SEAMJOIN_HUBSPOT_BASE_URL": config.hubspot_base_url,
+        "SEAMJOIN_HUBSPOT_BASE_URL": config.env["SEAMJOIN_HUBSPOT_BASE_URL"],
         "SEAMJOIN_PIPELINES_DIR": str(config.pipelines_dir),
+        "SEAMJOIN_DEPLOYMENT": str(DEMO),
     }
     child = subprocess.Popen(
         [sys.executable, "-m", "seamjoin.sync"],
@@ -585,9 +583,182 @@ def test_a_failed_second_read_is_a_failure_before_the_check(
     def broken(*_: Any) -> None:
         raise RuntimeError("second read failed")
 
-    monkeypatch.setattr(sync, "reread", broken)
+    monkeypatch.setattr(hubspot, "reread", broken)
     with pytest.raises(RuntimeError):
         run(config, at_ms=SYNC_MS + 3_600_000)
     with conn.cursor() as cur:
         cur.execute("SELECT object, error FROM meta.sync_runs ORDER BY id DESC LIMIT 2")
         assert sorted(cur.fetchall()) == [("contacts", "RuntimeError"), ("deals", "RuntimeError")]
+
+
+TELEMETRY_HOST = "telemetry.scalevector.ai"  # dlt's default telemetry endpoint (dlt 1.33)
+
+
+def deployment_with(tmp_path: Path, extra: str = "") -> Path:
+    """A copy of the demo folder; `extra` is appended to its seamjoin.toml, whose last section
+    is [hubspot.deals]."""
+    folder = tmp_path / "deployment"
+    folder.mkdir()
+    (folder / "seamjoin.toml").write_text((DEMO / "seamjoin.toml").read_text() + extra)
+    return folder
+
+
+def test_a_field_added_to_the_config_reaches_raw(
+    conn: Any, state: HubSpotState, config: Config, tmp_path: Path
+) -> None:
+    deal = min(source_ids(state, "deals"))
+    state.update("deals", deal, closedate="2026-11-20T10:00:00.000Z")
+    folder = deployment_with(tmp_path, 'closedate = "time"\n')
+    added = demo_config(DB_URL, TOKEN, config.env["SEAMJOIN_HUBSPOT_BASE_URL"],
+                        str(config.pipelines_dir), folder)  # fmt: skip
+    assert_in_step(conn, state, run(added))
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT data_type FROM information_schema.columns WHERE table_schema = 'raw'"
+            " AND table_name = 'hubspot_deals' AND column_name = 'closedate'"
+        )
+        assert cur.fetchall() == [(TS,)]
+        cur.execute("SELECT closedate FROM raw.hubspot_deals WHERE id = %s", (deal,))
+        assert cur.fetchone() == (datetime(2026, 11, 20, 10, tzinfo=UTC),)
+
+
+def test_a_configured_field_hubspot_lacks_stops_the_sync_by_name(
+    conn: Any, config: Config, tmp_path: Path
+) -> None:
+    folder = deployment_with(tmp_path, 'no_such_field = "text"\n')
+    lacking = demo_config(DB_URL, TOKEN, config.env["SEAMJOIN_HUBSPOT_BASE_URL"],
+                          str(config.pipelines_dir), folder)  # fmt: skip
+    with pytest.raises(Exception) as caught:
+        run(lacking)
+    assert "property no_such_field missing" in chain(caught.value)
+
+
+def test_a_connector_failure_is_recorded_for_that_connector_only(
+    conn: Any, state: HubSpotState, config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from seamjoin import connectors
+
+    def broken(*_: Any) -> list[Run]:
+        raise RuntimeError("other source unreachable")
+
+    other = SimpleNamespace(NAME="other", OBJECTS=("things",), check=lambda _: None, sync=broken)
+    monkeypatch.setattr(connectors, "CONNECTORS", (other, hubspot))  # the failing one first
+    both = replace(config, settings={**config.settings, "other": {}})
+    with pytest.raises(RuntimeError, match="other source unreachable"):
+        sync.run(both, now_ms=SYNC_MS, hub=client(config))
+    with conn.cursor() as cur:
+        cur.execute("SELECT source, object, ok, error FROM meta.sync_runs ORDER BY id")
+        assert cur.fetchall() == [
+            ("other", "things", False, "RuntimeError"),
+            ("hubspot", "contacts", True, None),
+            ("hubspot", "deals", True, None),
+        ]
+    assert set(raw_ids(conn, "deals")) == source_ids(state, "deals")
+
+
+def test_a_deployment_without_a_known_source_is_refused(config: Config) -> None:
+    from dataclasses import replace
+
+    from seamjoin.config import ConfigError
+
+    with pytest.raises(ConfigError, match=r"configures no source: expected one of \[hubspot\]"):
+        sync.run(replace(config, settings={}), now_ms=SYNC_MS)
+
+
+def test_a_sync_sends_nothing_to_dlt_telemetry(
+    conn: Any, state: HubSpotState, config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from urllib.parse import urlsplit
+
+    import requests
+    from dlt.common.runtime import telemetry
+    from requests.adapters import HTTPAdapter
+
+    hosts: list[str | None] = []
+    send = HTTPAdapter.send
+
+    def spy(self: HTTPAdapter, request: Any, *args: Any, **kwargs: Any) -> Any:
+        host = urlsplit(request.url).hostname
+        hosts.append(host)
+        if host == TELEMETRY_HOST:
+            raise requests.ConnectionError("blocked by the test")
+        return send(self, request, *args, **kwargs)
+
+    monkeypatch.setattr(HTTPAdapter, "send", spy)
+    assert_in_step(conn, state, run(config))
+    telemetry.stop_telemetry()  # waits for telemetry still queued
+    assert "127.0.0.1" in hosts  # the spy saw the sync's own requests
+    assert TELEMETRY_HOST not in hosts
+
+
+def test_the_command_reads_the_folder_and_its_env_file(
+    conn: Any, state: HubSpotState, config: Config, tmp_path: Path
+) -> None:
+    folder = deployment_with(tmp_path)
+    (folder / ".env").write_text(
+        f"SEAMJOIN_DB_URL={DB_URL}\nSEAMJOIN_HUBSPOT_TOKEN={TOKEN}\n"
+        f"SEAMJOIN_HUBSPOT_BASE_URL={config.env['SEAMJOIN_HUBSPOT_BASE_URL']}\n"
+        f"SEAMJOIN_PIPELINES_DIR={config.pipelines_dir}\n"
+    )
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SEAMJOIN_")}
+    command = [sys.executable, "-m", "seamjoin.cli"]
+    done = subprocess.run(
+        [*command, "sync", "--deployment", str(folder)], check=False, env=env, timeout=120
+    )
+    assert done.returncode == 0
+    assert set(raw_ids(conn, "deals")) == source_ids(state, "deals")
+    status = subprocess.run(
+        [*command, "status", "--deployment", str(folder)], check=False, env=env, timeout=60,
+        capture_output=True, text=True,
+    )  # fmt: skip
+    assert status.returncode == 0, status.stderr
+    lines = status.stdout.splitlines()
+    assert [line.split(":")[0] for line in lines[:2]] == ["hubspot contacts", "hubspot deals"]
+    assert all(line.endswith(": ok") for line in lines[:2])
+    assert lines[-1].startswith("Not stored: a failure after the last check")
+
+
+def test_an_added_field_reaches_existing_rows(
+    conn: Any, state: HubSpotState, config: Config, tmp_path: Path
+) -> None:
+    run(config)
+    deal = min(source_ids(state, "deals"))
+    # set in HubSpot without a change to the record: an incremental read would not see it
+    state.records["deals"][deal].props["closedate"] = "2026-11-20T10:00:00.000Z"
+    folder = deployment_with(tmp_path, 'closedate = "time"\n')
+    added = demo_config(DB_URL, TOKEN, config.env["SEAMJOIN_HUBSPOT_BASE_URL"],
+                        str(config.pipelines_dir), folder)  # fmt: skip
+    assert_in_step(conn, state, run(added, at_ms=SYNC_MS + 3_600_000))
+    with conn.cursor() as cur:
+        cur.execute("SELECT closedate FROM raw.hubspot_deals WHERE id = %s", (deal,))
+        assert cur.fetchone() == (datetime(2026, 11, 20, 10, tzinfo=UTC),)
+
+
+def test_a_field_hubspot_lacks_is_named_when_no_record_changed(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    run(config)
+    state.drop_property("deals", "dealstage")  # no record changes: nothing will be read
+    with pytest.raises(hubspot.SyncError, match="property dealstage missing from HubSpot"):
+        run(config, at_ms=SYNC_MS + 3_600_000)
+
+
+def test_a_configuration_error_writes_nothing_to_meta(conn: Any, config: Config) -> None:
+    from dataclasses import replace
+
+    from seamjoin.config import ConfigError
+
+    run(config)
+    with conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM meta.sync_runs")
+        before = cur.fetchone()
+    conn.commit()  # an open read would block a failure record's ALTER TABLE: a hang, not a red
+    no_token = {k: v for k, v in config.env.items() if k != "SEAMJOIN_HUBSPOT_TOKEN"}
+    with pytest.raises(ConfigError, match="^missing setting: SEAMJOIN_HUBSPOT_TOKEN$"):
+        sync.run(replace(config, env=no_token), now_ms=SYNC_MS + 3_600_000)
+    with conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM meta.sync_runs")
+        assert cur.fetchone() == before

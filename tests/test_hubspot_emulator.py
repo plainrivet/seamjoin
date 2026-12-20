@@ -522,3 +522,12 @@ def test_object_id_filters_and_sorts_as_a_number() -> None:
         assert hub.ids("contacts", {"filterGroups": [{"filters": [flt]}]}) == ["10"]
         sort = {"propertyName": "hs_object_id", "direction": "DESCENDING"}
         assert hub.ids("contacts", {"sorts": [sort]}) == ["10", "9"]
+
+
+def test_property_list_names_the_schema_and_drops_a_dropped_property(hub: Hub) -> None:
+    path = f"/crm/properties/{API_VERSION}/contacts"
+    _, _, before = hub.call("GET", path)
+    assert {"firstname", "phone", "lastmodifieddate"} <= {p["name"] for p in before["results"]}
+    hub.state.drop_property("contacts", "phone")
+    _, _, after = hub.call("GET", path)
+    assert "phone" not in {p["name"] for p in after["results"]}

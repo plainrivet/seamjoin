@@ -22,6 +22,7 @@ from typing import Any
 
 import psycopg2  # type: ignore[import-untyped]
 import pytest
+from deployment import DEMO, demo_config
 from mcp import Client
 from testdb import ADMIN_URL, MCP, SYNC, url
 
@@ -66,7 +67,7 @@ def ready(test_database: None, tmp_path: Path) -> Iterator[tuple[Config, Path, H
     admin.close()
     state = HubSpotState.from_company(COMPANY, NOW)
     with serve(state, TOKEN) as base:
-        yield Config(url(SYNC, SYNC_PW), TOKEN, base, str(tmp_path / "dlt")), tmp_path, state
+        yield demo_config(url(SYNC, SYNC_PW), TOKEN, base, str(tmp_path / "dlt")), tmp_path, state
 
 
 def sync_at(config: Config, hours: int = 0) -> None:
@@ -108,12 +109,14 @@ def test_no_canary_leaves_through_logs_errors_audit_or_answers(
     config, tmp, state = ready
     caplog.set_level(logging.DEBUG)
     seen: list[str] = []
+    base = config.env["SEAMJOIN_HUBSPOT_BASE_URL"]
 
     for name, value in (
         ("SEAMJOIN_DB_URL", config.db_url),
         ("SEAMJOIN_HUBSPOT_TOKEN", TOKEN),
-        ("SEAMJOIN_HUBSPOT_BASE_URL", config.hubspot_base_url),
+        ("SEAMJOIN_HUBSPOT_BASE_URL", base),
         ("SEAMJOIN_PIPELINES_DIR", config.pipelines_dir or ""),
+        ("SEAMJOIN_DEPLOYMENT", str(DEMO)),
     ):
         monkeypatch.setenv(name, value)
     import dlt
@@ -132,9 +135,9 @@ def test_no_canary_leaves_through_logs_errors_audit_or_answers(
     assert sync.main() == 0  # loads that package, then syncs: through the command line
     sync_at(config, hours=1)  # success again: nothing changed
     for broken in (  # failures: wrong token, database down, wrong password
-        Config(config.db_url, "pat-wrong", config.hubspot_base_url, config.pipelines_dir),
-        Config(url(SYNC, SYNC_PW, port=1), TOKEN, config.hubspot_base_url, str(tmp / "dlt2")),
-        Config(url(SYNC, "wrong-" + SYNC_PW), TOKEN, config.hubspot_base_url, str(tmp / "dlt3")),
+        demo_config(config.db_url, "pat-wrong", base, str(config.pipelines_dir)),
+        demo_config(url(SYNC, SYNC_PW, port=1), TOKEN, base, str(tmp / "dlt2")),
+        demo_config(url(SYNC, "wrong-" + SYNC_PW), TOKEN, base, str(tmp / "dlt3")),
     ):
         with pytest.raises(Exception) as caught:
             sync_at(broken, hours=1)

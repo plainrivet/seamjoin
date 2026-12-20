@@ -11,3 +11,7 @@ Measured against a live test account: response shapes and the 10,000-result sear
 HubSpot's documentation only: rate limits and the 429 response (the documentation does not mention
 `Retry-After`, so the emulator can answer with or without it). A check that had no live records to
 compare is reported as skipped, not passed.
+
+`seamjoin sync | serve | status --deployment <folder>` (or `SEAMJOIN_DEPLOYMENT=<folder>`). The folder is
+the client's own: `seamjoin.toml` (sources and their fields; secrets only as names of environment variables),
+`translate/*.sql`, and a `.env` that its `.gitignore` excludes. `examples/demo` is the demo deployment.

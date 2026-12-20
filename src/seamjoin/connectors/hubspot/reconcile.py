@@ -12,10 +12,8 @@
 
 from typing import Any
 
-from seamjoin.connectors.hubspot.api import LAST_MODIFIED, HubSpot
+from seamjoin.connectors.hubspot.api import LAST_MODIFIED, OBJECTS, HubSpot
 from seamjoin.meta import Run, record
-
-OBJECTS = ("contacts", "deals")
 
 
 def reconcile(hub: HubSpot, conn: Any, as_of_ms: int) -> list[Run]:

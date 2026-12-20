@@ -15,6 +15,9 @@ dependencies = [
     "pydantic>=2.14,<3",
 ]
 
+[project.scripts]
+seamjoin = "seamjoin.cli:main"
+
 [dependency-groups]
 dev = [
     "pytest",
