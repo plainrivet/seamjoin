@@ -1,4 +1,4 @@
-"""Connectors and the MCP server do not import each other.
+"""Connectors and the MCP server do not import each other, and no connector imports another.
 
 Every import is resolved to full module names: `from seamjoin import connectors` counts as
 seamjoin.connectors, relative imports are resolved against the file's package. Imports by name at
@@ -41,3 +41,16 @@ def test_the_server_does_not_import_connectors_or_sync() -> None:
     got = imports("mcp")
     assert not {m for m in got if m.startswith(bad)}
     assert not {m for m in got if m.startswith(("importlib", "__import__"))}
+
+
+def test_no_connector_imports_another() -> None:
+    connectors = [p.name for p in (PKG / "connectors").iterdir() if (p / "__init__.py").exists()]
+    assert connectors  # the walk found the packages it checks
+    for name in connectors:
+        got = imports(f"connectors/{name}")
+        assert not {
+            m
+            for m in got
+            if m == "seamjoin.connectors"  # the package, then .other by attribute
+            or (m.startswith("seamjoin.connectors.") and m.split(".")[2] != name)
+        }, name

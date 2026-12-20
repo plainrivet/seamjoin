@@ -59,7 +59,9 @@ def _delete_loaded_files(pipeline: Any) -> None:
     """dlt keeps a compressed copy of every loaded package in its working folder (~/.dlt/pipelines
     by default) and never removes it: personal data would outlive its deletion from HubSpot and
     from raw. Once a load is in Postgres, its files go. A failed package stays:
-    dlt needs it to finish the load."""
+    dlt needs it to finish the load. `_get_load_storage` is private: pyproject holds dlt to the
+    minor version it was tested on, and if it goes, every sync stops here with AttributeError,
+    after the load and before the check (test_leaks reads the folder for personal data)."""
     for load_id in pipeline.list_completed_load_packages():
         pipeline._get_load_storage().delete_loaded_package(load_id)
 

@@ -68,7 +68,8 @@ def clean(text: str | None) -> str | None:
     marks = 0
     for ch in unicodedata.normalize("NFC", text):
         cat, cp = unicodedata.category(ch), ord(ch)
-        if cat == "Cc":  # line and paragraph separators: split() below treats them as spaces
+        if cat == "Cc":  # tab, newline and other controls: a space; U+2028/2029 (Zl, Zp) are
+            # kept here and become spaces in the whitespace collapse below
             kept.append(" ")
             marks = 0
         elif cat.startswith("C") or _invisible(cp):
