@@ -15,10 +15,10 @@ Needs Postgres from `docker compose up -d`, like test_layers.
 
 import os
 import secrets
+import shutil
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime
-from importlib.resources import files
 from pathlib import Path
 from typing import Any
 
@@ -30,7 +30,7 @@ from test_layers import MCP_URL, SYNC_URL, TOKEN, rows, setup_roles
 from testdb import ADMIN_URL, MAINTENANCE_URL, MCP, SYNC
 
 from seamjoin import layers, sync
-from seamjoin.config import ConfigError
+from seamjoin.config import ConfigError, Phones, phones, read_settings
 from seamjoin.config import load as load_config
 from seamjoin.connectors.hubspot import HubSpot
 from seamjoin.demo import bookings_db
@@ -42,7 +42,7 @@ pytestmark = pytest.mark.db
 
 NOW = datetime(2026, 12, 1, tzinfo=UTC)
 SYNC_AT = datetime(2026, 12, 2, tzinfo=UTC)  # after the visits' changes (the source's bound)
-MATCH = files("seamjoin.layers").joinpath("match.sql")
+MATCH_SQL = layers.match_sql(Phones("380", "0", (9,)))  # the demo's setting
 VISITS_SQL = (DEMO / "translate" / "visits.sql").read_text()
 
 Person = tuple[str, str | None, str | None]  # contact id, phone, email
@@ -61,7 +61,7 @@ def scratch(test_database: None) -> Iterator[Any]:
         cur.execute("CREATE SCHEMA core; CREATE SCHEMA raw")
         cur.execute("CREATE TABLE core.people (person_id text, phone text, email text)")
         cur.execute("CREATE TABLE core.visits (visit_id bigint, phone text, email text)")
-        cur.execute(MATCH.read_text())
+        cur.execute(MATCH_SQL)
     yield conn
     with conn.cursor() as cur:
         cur.execute("DROP SCHEMA core CASCADE; DROP SCHEMA raw CASCADE")
@@ -199,6 +199,145 @@ def test_a_phone_that_gives_a_key_wins_over_the_email(scratch: Any) -> None:
             "SELECT visit_id::int, coalesce(phone_key, email_key) FROM core.match_keys WHERE visit_id IS NOT NULL"
         )
         assert dict(cur.fetchall()) == {1: "phone:+380501234567", 2: "email:a@x.org", 3: None}
+
+
+# --- other countries --------------------------------------------------------------------------
+
+COUNTRIES = {
+    "Ukraine": Phones("380", "0", (9,)),
+    "Poland": Phones("48", "", (9,)),
+    "United States": Phones("1", "", (10,)),
+    "United Kingdom": Phones("44", "0", (9, 10)),
+    "Germany": Phones("49", "0", (7, 8, 9, 10, 11)),
+    "Italy": Phones("39", "", (6, 7, 8, 9, 10, 11)),
+    "Russia": Phones("7", "8", (10,)),
+    "Hungary": Phones("36", "06", (8, 9)),
+}
+# One number: the ways to write it, and texts that are near it and are not it.
+SAME: list[tuple[str, str, list[str], list[str]]] = [
+    ("Ukraine", "+380501234567",
+     ["0501234567", "380501234567", "00380501234567", "+380 (0)50 123 45 67"],
+     ["501234567", "05012345678", "+48501234567", "0501234568"]),
+    ("Poland", "+48601000002",
+     ["601 000 002", "48 601 000 002", "0048 601 000 002", "(601) 000-002"],
+     ["60100000", "6010000020", "0601000002", "+49601000002", "601 000 003", "+380601000002"]),
+    ("Poland", "+48480100200", ["480 100 200", "48 480 100 200"], ["480 100 20", "48 010 020"]),
+    ("United States", "+12025550100",
+     ["(202) 555-0100", "202.555.0100", "1 (202) 555-0100", "1-202-555-0100", "001 202 555 0100"],
+     ["555-0100", "202 555 010", "12 202 555 0100", "0202 555 0100", "202 555 0101",
+      "+44 2025550100"]),
+    ("United Kingdom", "+442079460958",
+     ["020 7946 0958", "44 20 7946 0958", "0044 20 7946 0958", "+44 (0)20 7946 0958"],
+     ["20 7946 0958", "020 7946 095", "020 7946 09581", "+49 20 7946 0958"]),
+    ("United Kingdom", "+44120412345",  # nine digits after the code
+     ["01204 12345", "+44 (0)1204 12345", "0044 (0)1204 12345", "44 1204 12345"],
+     ["1204 12345", "01204 1234", "01204 123456"]),
+    ("Germany", "+49301234567",
+     ["030 1234567", "0049 30 1234567", "49 30 1234567", "+49 (0)30 1234567", "030 123-4567"],
+     ["30 1234567", "030 12345678", "030 123456", "+43 30 1234567"]),
+    ("Germany", "+4930123456",  # 0049... is as long as 0 and eleven digits
+     ["030 123456", "0049 30 123456", "+49 (0) 30 123456"], ["030 1234567", "0043 30 123456"]),
+    ("Germany", "+4915123456789", ["01512 3456789", "0049 1512 3456789"], ["01512 34567890"]),
+    ("Germany", "+4311234567", ["0043 1 1234567"], ["01 1234567", "0431 1234567"]),
+    ("Italy", "+390612345678",
+     ["06 12345678", "0039 06 12345678", "39 06 12345678"], ["6 12345678", "+39 6 12345678"]),
+    ("Italy", "+393912345678",  # a national length wins over 39 and eight digits
+     ["391 234 5678", "+39 391 234 5678"], ["12345678", "+39 12345678"]),
+    ("Russia", "+78121234567",  # its own 8 is not the trunk prefix
+     ["8 812 123-45-67", "7 812 123 45 67", "+7 (812) 123-45-67"], ["812 1234567", "8 121234567"]),
+    ("Hungary", "+3612345678", ["06 1 234 5678", "0036 1 234 5678"], ["01 234 5678", "6 12345678"]),
+]  # fmt: skip
+
+
+@pytest.mark.parametrize(("country", "number", "written", "near"), SAME)
+def test_a_number_of_each_country_meets_its_other_forms_and_no_near_one(
+    scratch: Any, country: str, number: str, written: list[str], near: list[str]
+) -> None:
+    with scratch.cursor() as cur:
+        cur.execute("DROP VIEW core.phone_rules CASCADE")
+        cur.execute(layers.match_sql(COUNTRIES[country]))
+    forms = [number, *written]
+    for contact in forms:  # each form on the HubSpot side, all on the other
+        visits: list[Visit] = [(n, text, None) for n, text in enumerate([*forms, *near], 1)]
+        got = links(scratch, [("ann", contact, None)], visits)
+        found = {visits[v - 1][1] for v, _, person, _ in got if person == "ann"}
+        assert found == set(forms), contact
+
+
+@pytest.mark.parametrize("country", COUNTRIES)
+def test_a_number_of_another_country_and_a_repeated_digit_are_the_same_everywhere(
+    scratch: Any, country: str
+) -> None:
+    with scratch.cursor() as cur:
+        cur.execute("DROP VIEW core.phone_rules CASCADE")
+        cur.execute(layers.match_sql(COUNTRIES[country]))
+    code = COUNTRIES[country].country_code
+    texts = {
+        "+351 21 123 4567": "phone:+351211234567",
+        "00351 21 123 4567": "phone:+351211234567",
+        "+351 1234": None,
+        "0000000000": None,
+        f"+{code} 000 000 000": None,
+        f"+{code} 1234": None,  # too short for the country
+        f"+{code} 123456789012345": None,
+    }
+    load(scratch, [], [(n, text, None) for n, text in enumerate(texts, 1)])
+    with scratch.cursor() as cur:
+        cur.execute(
+            "SELECT phone_key FROM core.match_keys ORDER BY visit_id::int",
+        )
+        assert [key for (key,) in cur.fetchall()] == list(texts.values())
+
+
+PHONES = '[phones]\ncountry_code = "380"\ntrunk_prefix = "0"\nnational_digits = [9]\n'
+BOTH = 'timezone = "UTC"\n[hubspot]\n[postgres]\n'
+
+
+def settings_of(tmp_path: Path, text: str) -> dict[str, Any]:
+    (tmp_path / "seamjoin.toml").write_text(text)
+    return read_settings(tmp_path)
+
+
+def test_the_country_is_read_and_required_only_with_both_sources(tmp_path: Path) -> None:
+    assert phones(read_settings(DEMO)) == Phones("380", "0", (9,))
+    varied = (
+        BOTH + '[phones]\ncountry_code = "44"\ntrunk_prefix = ""\nnational_digits = [10, 9, 9]\n'
+    )
+    assert phones(settings_of(tmp_path, varied)) == Phones("44", "", (9, 10))
+    assert phones(settings_of(tmp_path, 'timezone = "UTC"\n[hubspot]\n')) is None
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "says"),
+    [
+        (PHONES, "", "needs a section"),
+        ("[phones]", "[phone]", "needs a section"),
+        ('trunk_prefix = "0"\n', "", "needs a section"),
+        ("trunk_prefix", "trunk", "needs a section"),
+        ("[9]\n", "[9]\nmore = 1\n", "needs a section"),
+        *(('"380"', v, "country_code") for v in (
+            "380", '""', '"+380"', '"0380"', '"3801"', '"38a"', '"3\\n"', "\"1';\"", '"٣٨"')),
+        *(('"0"', v, "trunk_prefix") for v in ("0", '"0\'"', '"0|"', '"0000"', '"0\\n"', '"380"')),
+        *(("[9]", v, "national_digits") for v in (
+            "9", "[]", '["9"]', "[9.0]", "[true]", "[4]", "[13]", "[9, -1]")),
+    ],
+)  # fmt: skip
+def test_a_missing_or_wrong_country_stops_the_sync_with_one_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    old: str, new: str, says: str,
+) -> None:  # fmt: skip
+    from seamjoin import cli
+
+    text = PHONES.replace(old, new, 1)
+    assert text != PHONES
+    (tmp_path / "seamjoin.toml").write_text(BOTH + text)
+    monkeypatch.setenv("SEAMJOIN_DB_URL", "postgresql://nobody@127.0.0.1:1/x")
+    monkeypatch.setenv("SEAMJOIN_DEPLOYMENT", str(tmp_path))
+    assert cli.main(["sync"]) == 2
+    err = capsys.readouterr().err
+    assert err.startswith("seamjoin: seamjoin.toml: ") and says in err and err.count("\n") == 1
+    if says == "needs a section":  # it says all that is to be written
+        assert all(line in err for line in PHONES.splitlines())
 
 
 # --- pairs, both directions ---------------------------------------------------------------------
@@ -375,7 +514,7 @@ def test_visit_ids_of_any_type_are_text_in_the_links(scratch: Any) -> None:
         cur.execute("DROP SCHEMA core CASCADE; CREATE SCHEMA core")
         cur.execute("CREATE TABLE core.people (person_id text, phone text, email text)")
         cur.execute("CREATE TABLE core.visits (visit_id uuid, phone text, email text)")
-        cur.execute(MATCH.read_text())
+        cur.execute(MATCH_SQL)
         first, second = (
             "0" * 8 + "-0000-0000-0000-" + "0" * 12,
             "f" * 8 + "-0000-0000-0000-" + "0" * 12,
@@ -493,7 +632,7 @@ def load_world(conn: Any, seed: int, now: datetime) -> dict[str, Any]:
             " starts_at timestamptz, type text, status text, changed_at timestamptz)"
         )
         cur.execute(VISITS_SQL)
-        cur.execute(MATCH.read_text())
+        cur.execute(MATCH_SQL)
         cur.executemany(
             "INSERT INTO core.people VALUES (%s, %s, %s)",
             [(c.id, c.phone, c.email) for c in company.contacts],
@@ -764,6 +903,18 @@ def test_the_layers_are_rebuilt_when_match_sql_changes(
         conn = psycopg2.connect(SYNC_URL)
         try:
             assert layers.build(conn, texts) is False
+            # another country in the folder's setting is another SQL, applied at the next sync
+            folder = tmp_path / "deployment"
+            shutil.copytree(DEMO, folder)
+            toml = folder / "seamjoin.toml"
+            toml.write_text(toml.read_text().replace('country_code = "380"', 'country_code = "48"'))
+            env["SEAMJOIN_DEPLOYMENT"] = str(folder)
+            sync_demo(env)
+            assert layers.build(conn, layers.sql_texts(load_config(env))) is False
+            keys = rows(
+                SYNC_URL, "SELECT phone_key FROM core.match_keys WHERE visit_id IS NOT NULL"
+            )
+            assert any(k and k.startswith("phone:+48") for (k,) in keys)
             assert layers.build(conn, {**texts, "match": texts["match"] + "\n-- changed\n"}) is True
         finally:
             conn.close()

@@ -103,6 +103,54 @@ def timezone(settings: dict[str, Any]) -> str:
     return name
 
 
+@dataclass(frozen=True)
+class Phones:
+    """How the deployment's people write phone numbers without `+`; the rules that use it are at
+    the top of layers/match.sql."""
+
+    country_code: str
+    trunk_prefix: str
+    national_digits: tuple[int, ...]
+
+
+PHONES = (
+    '[phones] with country_code = "380", trunk_prefix = "0" and national_digits = [9]'
+    " (these are Ukraine's: write your country's)"
+)
+
+
+def phones(settings: dict[str, Any]) -> Phones | None:
+    """The [phones] section of seamjoin.toml, required (no default: a wrong country matches nobody
+    and warns of nothing) when both sources are configured; None otherwise, as only the matching
+    of people reads it. The two texts are put into the SQL of a view: ASCII digits only."""
+    if not {"hubspot", "postgres"} <= settings.keys():
+        return None
+    got = settings.get("phones")
+    if not isinstance(got, dict) or got.keys() != Phones.__dataclass_fields__.keys():
+        raise ConfigError(f"seamjoin.toml: matching people by phone needs a section {PHONES}")
+    code, trunk, lengths = got["country_code"], got["trunk_prefix"], got["national_digits"]
+    if not isinstance(code, str) or not re.fullmatch(r"[1-9][0-9]{0,2}", code):
+        raise ConfigError(
+            f"seamjoin.toml: [phones] country_code {code!r} must be one to three digits in quotes,"
+            ' without + or 0 in front, such as "380"'
+        )
+    if not isinstance(trunk, str) or not re.fullmatch(r"[0-9]{0,3}", trunk) or trunk == code:
+        raise ConfigError(
+            f"seamjoin.toml: [phones] trunk_prefix {trunk!r} must be up to three digits in quotes,"
+            ' such as "0", and not the country code: "" where numbers have none (the United States)'
+        )
+    if (
+        not isinstance(lengths, list)
+        or not lengths
+        or not all(type(n) is int and 8 <= len(code) + n <= 15 for n in lengths)
+    ):
+        raise ConfigError(
+            f"seamjoin.toml: [phones] national_digits {lengths!r} must list how many digits follow"
+            " the country code, such as [9] or [9, 10]: 8 to 15 together with it"
+        )
+    return Phones(code, trunk, tuple(sorted(set(lengths))))
+
+
 def read_settings(deployment: Path) -> dict[str, Any]:
     """The folder's seamjoin.toml as read. The MCP server reads it too, and has no SEAMJOIN_DB_URL."""
     toml = deployment / "seamjoin.toml"
@@ -113,6 +161,7 @@ def read_settings(deployment: Path) -> dict[str, Any]:
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"{toml}: {e}") from None
     timezone(settings)
+    phones(settings)
     return settings
 
 

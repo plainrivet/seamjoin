@@ -503,6 +503,14 @@ OPEN = "FROM business.open_deals WHERE %(few)s > 0"
             r'\.sql: relation "business.no_such" does not exist',
         ),
         (
+            f"SELECT deal_id, (SELECT max(name) FROM core.deals) AS deal_name {OPEN}",
+            r"\.sql: its SELECT reads core\.deals; a question may read only business",
+        ),
+        (
+            f"SELECT deal_id, (SELECT id FROM raw.hubspot_deals, meta.sync_lock) deal_name {OPEN}",
+            r"\.sql: its SELECT reads meta\.sync_lock, raw\.hubspot_deals; a question",
+        ),
+        (
             f"WITH gone AS (DELETE FROM raw.hubspot_deals RETURNING 1) SELECT deal_id, deal_name {OPEN}",
             r"\.sql: WITH clause containing a data-modifying statement must be at the top level",
         ),
@@ -514,6 +522,8 @@ OPEN = "FROM business.open_deals WHERE %(few)s > 0"
         "missing column",
         "repeated column",
         "unknown relation",
+        "another layer",
+        "two of them",
         "a write in a CTE",
     ],
 )
@@ -746,3 +756,34 @@ def test_the_server_does_not_start_without_a_question(
     with pytest.raises(SystemExit) as stop:
         srv.main()
     assert stop.value.code == 2 and "no question" in capsys.readouterr().err
+
+
+def test_a_select_the_role_may_not_run_says_so_and_not_that_postgres_is_down(
+    config: Config, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    run(config)  # the file comes after the sync, which would have refused it
+    sql = "-- answer\nSELECT deal_id, name AS deal_name FROM core.deals\n"
+    with caplog.at_level(logging.INFO):
+        out = call(deployment(tmp_path, other_things=(sql, TOML)), "other_things")
+    assert out.is_error and out.content[0].text.endswith(
+        "Question other_things is misconfigured: its query reads something the read-only role "
+        "may not (InsufficientPrivilege). A question may read only `business`."
+    )
+    assert audit_lines(caplog)[-1]["outcome"] == "misconfigured"
+
+
+@pytest.mark.parametrize("value", [None, " "])
+def test_the_server_does_not_start_without_its_database_url(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], value: str | None
+) -> None:
+    from seamjoin.mcp import server as srv
+
+    monkeypatch.setenv("SEAMJOIN_DEPLOYMENT", str(hubspot_only()))
+    monkeypatch.delenv("SEAMJOIN_MCP_DB_URL")
+    if value is not None:
+        monkeypatch.setenv("SEAMJOIN_MCP_DB_URL", value)
+    monkeypatch.setattr(srv.QuestionServer, "run", lambda *_: pytest.fail("the server started"))
+    with pytest.raises(SystemExit) as stop:
+        srv.main()
+    assert stop.value.code == 2
+    assert capsys.readouterr().err == "seamjoin: missing setting: SEAMJOIN_MCP_DB_URL\n"

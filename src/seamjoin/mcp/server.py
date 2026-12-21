@@ -400,6 +400,11 @@ def _answer(
                     f"Question {q.name}: its views are not built or are out of date "
                     f"({type(e).__name__}). Run the sync."
                 ) from None
+            except psycopg2.errors.InsufficientPrivilege as e:
+                raise Misconfigured(
+                    f"Question {q.name} is misconfigured: its query reads something the read-only "
+                    f"role may not ({type(e).__name__}). A question may read only `business`."
+                ) from None
             columns = [d.name for d in cur.description or []]
             _same_columns(q, columns)
             records = [dict(zip(columns, map(_clean_value, r), strict=True)) for r in cur]
@@ -497,7 +502,9 @@ def main() -> None:
     try:
         add_env_file(os.environ)
         server = build_server(folder(os.environ))
-    except ConfigError as e:  # no folder, a bad .env or a wrong question: one line, no traceback
+        if not os.environ.get("SEAMJOIN_MCP_DB_URL", "").strip():
+            raise ConfigError("missing setting: SEAMJOIN_MCP_DB_URL")
+    except ConfigError as e:  # a missing setting, a bad .env or question: one line, no traceback
         print(f"seamjoin: {e}", file=sys.stderr)
         raise SystemExit(2) from None
     logging.basicConfig(stream=sys.stderr, level=logging.INFO, format="%(asctime)s %(message)s")

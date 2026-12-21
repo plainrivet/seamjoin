@@ -10,8 +10,9 @@ relation or function they create is an error naming it, and so is changing or dr
 before the file, a connector's core view included. Not checked: rights (GRANT) a file gives; the
 files' author is trusted with the database. After the build, on every sync, `check_questions` runs
 each question's SELECT once (see seamjoin.questions). The sync rebuilds the layers only
-when any of that SQL changed (a new seamjoin version, an edited file in the deployment): the
-hash of every name and text is kept in meta.layers. Views read `raw` live, so a sync that
+when any of that SQL changed (a new seamjoin version, an edited file in the deployment, another
+[phones] in seamjoin.toml, which is a view in that SQL): the hash of every name and text is kept in
+meta.layers. Views read `raw` live, so a sync that
 changes no SQL needs no lock on them, and a reader that holds a transaction open does not stop
 it. A rebuild drops and recreates the views in one transaction (a failed rebuild leaves the old
 views) and waits for readers at most LOCK_TIMEOUT, then fails the sync with Postgres's lock
@@ -29,7 +30,7 @@ from typing import Any
 import psycopg2  # type: ignore[import-untyped]
 
 from seamjoin import questions
-from seamjoin.config import Config, ConfigError, timezone
+from seamjoin.config import Config, ConfigError, Phones, phones, timezone
 from seamjoin.connectors import configured
 from seamjoin.meta import ensure_schema
 from seamjoin.pgerrors import reason
@@ -46,13 +47,24 @@ def sql_texts(config: Config) -> dict[str, str]:
     texts = {c.NAME: files(c).joinpath("core.sql").read_text() for c in configured(config.settings)}
     for path in sorted((config.deployment / "translate").glob("*.sql")):
         texts[f"translate/{path.name}"] = path.read_text()
-    if {"hubspot", "postgres"} <= {c.NAME for c in configured(config.settings)}:
-        texts["match"] = files(__package__).joinpath("match.sql").read_text()
+    if (rules := phones(config.settings)) is not None:  # both sources are configured
+        texts["match"] = match_sql(rules)
     texts["business"] = files(__package__).joinpath("business.sql").read_text()
     for q in questions.load(config.deployment, config.settings):
         if q.views:
             texts[f"questions/{q.name}.sql"] = q.views
     return texts
+
+
+def match_sql(rules: Phones) -> str:
+    """match.sql after the view it reads the country's phone rules from; config.phones has checked
+    that they are digits."""
+    lengths = "|".join(f"[0-9]{{{n}}}" for n in rules.national_digits)
+    return (
+        f"CREATE VIEW core.phone_rules AS SELECT '{rules.country_code}'::text AS country_code,"
+        f" '{rules.trunk_prefix}'::text AS trunk_prefix, '({lengths})'::text AS national;\n"
+        + files(__package__).joinpath("match.sql").read_text()
+    )
 
 
 def build(conn: Any, texts: dict[str, str]) -> bool:
@@ -129,14 +141,30 @@ def _relations(cur: Any) -> dict[tuple[str, str, str], str]:
     return {(s, r, k): d for s, r, k, d in cur.fetchall()}
 
 
+# A view of a question's SELECT, made and rolled back: Postgres records every table and view it
+# names, at any depth (what a view of `business` reads in turn is that view's own).
+PROBE = "core.seamjoin_probe"
+READS = """
+SELECT DISTINCT n.nspname || '.' || c.relname
+FROM pg_rewrite r
+JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+JOIN pg_class c ON d.refclassid = 'pg_class'::regclass AND c.oid = d.refobjid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE r.ev_class = %s::regclass AND c.oid <> r.ev_class
+  AND n.nspname NOT IN ('business', 'pg_catalog', 'information_schema')
+ORDER BY 1
+"""
+
+
 def check_questions(conn: Any, config: Config) -> None:
     """Every question's SELECT, on every sync after the layers are built: run with the default
     parameters and the time now, as `LIMIT 0` in a transaction that is rolled back (LIMIT 0 plans
     the query and runs none of it: a failure at run time is not found). A
-    database error, or a column that is not a declared field (extra, missing, repeated), is a
-    ConfigError naming the file and, for an error, its reason. The sync
-    role sees more than the MCP role: this does not prove the MCP role may read what the SELECT
-    reads (its rights come from default privileges on `business`)."""
+    database error, a column that is not a declared field (extra, missing, repeated), or a table or
+    view outside `business` is a ConfigError naming the file and, for an error, its reason. The
+    sync role sees more than the MCP role and does not know its name, so it cannot ask Postgres
+    what that role may read: READS lists what the SELECT names instead. Not found here: a right
+    taken from the MCP role on `business` itself, a function it may not run."""
     zone = timezone(config.settings)
     for q in questions.load(config.deployment, config.settings):
         args = {AS_OF: datetime.now(UTC)} | {n: p.default for n, p in q.spec.parameters.items()}
@@ -150,6 +178,9 @@ def check_questions(conn: Any, config: Config) -> None:
                     ) from None
                 cur.execute(f"SELECT * FROM ({q.select}\n) q LIMIT 0", args)
                 got = [d.name for d in cur.description]
+                cur.execute(f"CREATE VIEW {PROBE} AS SELECT 1 FROM ({q.select}\n) q", args)
+                cur.execute(READS, (PROBE,))
+                outside = [name for (name,) in cur.fetchall()]
         except ConfigError:
             raise
         except Exception as e:  # noqa: BLE001 - named with its file and raised
@@ -157,6 +188,11 @@ def check_questions(conn: Any, config: Config) -> None:
             raise ConfigError(f"questions/{q.name}.sql: {why}") from None
         finally:
             conn.rollback()
+        if outside:
+            raise ConfigError(
+                f"questions/{q.name}.sql: its SELECT reads {', '.join(outside)}; a question may"
+                " read only business: put a view of it in the part before the marker"
+            )
         declared = [f.name for f in q.spec.output.fields]
         for name in sorted(set(got)):
             problem = (

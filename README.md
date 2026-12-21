@@ -22,6 +22,9 @@ names, is its address, `postgresql://seamjoin:seamjoin_local@127.0.0.1:56432/sea
 People are matched between the two sources in SQL (`src/seamjoin/layers/match.sql`, `core.person_links`): the key is
 the phone in international form, else the email; a name is never a key. With both sources configured, the folder's
 `translate/*.sql` must define `core.visits` with at least `visit_id`, `phone` and `email` (see `examples/demo/translate`).
+The section `[phones]` of `seamjoin.toml` is then required too: the country whose numbers people
+write without a country code (its code, its trunk prefix such as `0`, how many digits follow).
+What it does not cover is listed at the top of `match.sql`.
 `raw` then holds the clients' names, phones and emails in plain text. Give the sync a role that can only read the
 client's database.
 

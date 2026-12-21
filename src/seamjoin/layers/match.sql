@@ -9,16 +9,30 @@
 -- two other dashes a plain one, zero-width and direction marks go (the ones in the list below).
 --
 -- Phone: trimmed text of a leading `+` (only there) and digits, with spaces, round brackets,
--- dashes and dots anywhere. After the separators are dropped, the digits are read as
---   +<country code and number>      8 to 15 digits, first not 0
---   0 and nine digits                Ukrainian national form: +380 and the nine
---   380 and nine digits              as written without `+`
---   00<country code and number>      the `00` prefix, 8 to 15 digits after it
--- A number starting 380 (with or without `+` or `00`) must have exactly nine digits after it.
--- `0` and nine digits wins over a `00`-prefixed number of eight digits (both are ten digits).
+-- dashes and dots anywhere. How people write a number of their own country is the deployment's
+-- setting ([phones] in seamjoin.toml, here the view core.phone_rules): the country code, the trunk
+-- prefix a national number starts with (may be empty) and how many digits a national number has
+-- without it (one or more lengths). After the separators are dropped, the digits are read as the
+-- first of these that fits:
+--   +<country code and number>       any country
+--   00<country code and number>      any country; the digit after 00 is not 0
+--   <trunk prefix><national number>  the country of the setting
+--   <its country code and number>    as written without `+`
+-- An international number has 8 to 15 digits. One of the setting's country must have a national
+-- number of an allowed length after the country code; a trunk prefix written between the two, as
+-- in +44 (0)20 7946 0958, is dropped.
+-- Where two readings fit one text:
+--   * 00 and a digit other than 0 is international, though 0 and a national number may be as long
+--     (0043 1 234567 in Germany): national numbers do not start with 0 after a trunk 0;
+--   * with no trunk prefix, a text of a national length is national, though it may start with the
+--     digits of the country code (391 234 5678 in Italy): a number without `+` is more likely
+--     national (an assumption, not measured);
+--   * after the country code, the trunk prefix is dropped when what is left still has an allowed
+--     length (+49 (0)30 1234567, where both 9 and 10 digits are allowed); else it is a part of the
+--     number (+7 812 1234567 in Russia, whose trunk prefix is 8).
 -- Anything else is not a phone and gives no key from the phone: letters (an extension such as
--- `ext 12`), another symbol, a `+` inside, too few or too many digits, nine digits with no
--- prefix; also one digit repeated (0000000000), which people type for "no phone".
+-- `ext 12`), another symbol, a `+` inside, too few or too many digits, a national number without
+-- the country's trunk prefix; also one digit repeated (0000000000), typed for "no phone".
 -- A visit's phone that gives a key wins: its e-mail is used only when the phone gives none, not
 -- when no contact has that phone.
 --
@@ -31,13 +45,18 @@
 --     of them is a contact: names are not compared;
 --   * a placeholder that looks real (no@email.com, +1234567890) is a key like any other: a
 --     deployment whose staff type one turns it into NULL in its translate/*.sql;
---   * a foreign number in its national form with 0 and nine digits (0612345678) is read as
---     Ukrainian;
+--   * a number in the national form of another country is read as one of the setting's country
+--     when it fits, else it gives no key: a deployment has one country;
+--   * not read, so no key or a wrong one: an international prefix other than 00 (011 in the United
+--     States, 0011 in Australia, 010 in Japan), a carrier code (Brazil), digits a mobile number
+--     has in one form only (Argentina's 9 and 15), a local number without its area code. Italy
+--     keeps its 0 after +39: its trunk prefix is empty, and +39 6 for +39 06 is not repaired;
 --   * visits of one person, some with the phone and some with only the e-mail, are one client
 --     only through a contact that has both; without one they are two.
 CREATE VIEW core.match_keys AS
 SELECT s.person_id, s.visit_id,
-       CASE WHEN n.number !~ '^(380)?([0-9])\2*$' THEN 'phone:+' || n.number END AS phone_key,
+       CASE WHEN n.number !~ ('^(' || r.country_code || ')?([0-9])\2*$')
+            THEN 'phone:+' || n.number END AS phone_key,
        'email:' || e.address AS email_key
 FROM (SELECT o.person_id, o.visit_id,
              translate(o.phone, c.unseen, c.plain) AS phone,
@@ -49,21 +68,27 @@ FROM (SELECT o.person_id, o.visit_id,
       CROSS JOIN (VALUES (U&'\00A0\2003\2007\2009\202F\3000\2011\2013'
                           '\200B\200E\200F\202A\202C\202D\2060\FEFF', '      --'))
                  AS c (unseen, plain)) s
+CROSS JOIN core.phone_rules r
 LEFT JOIN LATERAL (
     SELECT t.text, regexp_replace(t.text, '[^0-9]', '', 'g') AS digits
     FROM (SELECT regexp_replace(s.phone, '^[[:space:]]+|[[:space:]]+$', '', 'g') AS text) t
     WHERE t.text ~ '^\+?[0-9[:space:]().-]+$'
 ) p ON true
+LEFT JOIN LATERAL (  -- the first reading that fits, its length not checked yet
+    SELECT CASE
+        WHEN left(p.text, 1) = '+' THEN p.digits
+        WHEN p.digits ~ '^00[1-9]' THEN substr(p.digits, 3)
+        WHEN p.digits ~ ('^' || r.trunk_prefix || r.national || '$')
+            THEN r.country_code || substr(p.digits, length(r.trunk_prefix) + 1)
+        WHEN p.digits ~ ('^' || r.country_code) THEN p.digits
+    END AS digits
+) i ON true
 LEFT JOIN LATERAL (
     SELECT CASE
-        WHEN left(p.text, 1) = '+' THEN
-            CASE WHEN p.digits ~ '^[1-9][0-9]{7,14}$'
-                  AND (p.digits !~ '^380' OR p.digits ~ '^380[0-9]{9}$') THEN p.digits END
-        WHEN p.digits ~ '^0[0-9]{9}$' THEN '380' || substr(p.digits, 2)
-        WHEN p.digits ~ '^380[0-9]{9}$' THEN p.digits
-        WHEN p.digits ~ '^00[1-9][0-9]{7,14}$'
-             AND (substr(p.digits, 3) !~ '^380' OR substr(p.digits, 3) ~ '^380[0-9]{9}$')
-            THEN substr(p.digits, 3)
+        WHEN i.digits !~ ('^' || r.country_code) THEN substring(i.digits FROM '^[1-9][0-9]{7,14}$')
+        WHEN i.digits ~ ('^' || r.country_code || r.trunk_prefix || r.national || '$')
+            THEN r.country_code || substr(i.digits, length(r.country_code || r.trunk_prefix) + 1)
+        WHEN i.digits ~ ('^' || r.country_code || r.national || '$') THEN i.digits
     END AS number
 ) n ON true
 CROSS JOIN LATERAL (

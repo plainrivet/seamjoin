@@ -46,3 +46,10 @@ url_env = "SEAMJOIN_BOOKINGS_URL"
 key = "id"
 changed = "changed_at"
 columns = ["client_name", "phone", "email", "starts_at", "type", "status"]
+
+# How people write a phone number without its country code; it applies to both sources, because
+# people are matched by phone. Changing it takes effect at the next sync.
+[phones]
+country_code = "380"  # added to a number written without one
+trunk_prefix = "0"  # what a national number starts with; "" where there is none
+national_digits = [9]  # how many digits follow the country code; [9, 10] where it varies

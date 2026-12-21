@@ -599,6 +599,7 @@ def test_a_table_named_deals_does_not_meet_hubspots(conn: Any, src: Any, tmp_pat
     toml = (hubspot_only() / "seamjoin.toml").read_text() + (
         '\n[postgres]\nurl_env = "SEAMJOIN_SOURCE_URL"\n[postgres.deals]\nkey = "id"\n'
         'changed = "changed_at"\ncolumns = ["title"]\n'
+        '[phones]\ncountry_code = "380"\ntrunk_prefix = "0"\nnational_digits = [9]\n'
     )
     with serve(state, "test-token") as base:
         config = deployment(

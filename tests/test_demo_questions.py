@@ -38,7 +38,7 @@ from psycopg2 import sql
 from test_demo_bookings import clients as visit_clients
 from test_demo_bookings import kyiv_days_before, last_inspections, ref
 from test_layers import MCP_URL, TOKEN, setup_roles
-from test_matching import MATCH, VISITS_SQL, demo_env, sync_demo
+from test_matching import MATCH_SQL, VISITS_SQL, demo_env, sync_demo
 from testdb import ADMIN_URL, MAINTENANCE_URL, MCP, SYNC
 
 from seamjoin import questions as question_files
@@ -1566,7 +1566,7 @@ def volume(test_database: None) -> Iterator[Any]:
         "INSERT INTO core.managers SELECT (1000 + i)::text, 'Manager', i::text, NULL"
         " FROM generate_series(1, 4) i"
     )
-    cur.execute(MATCH.read_text())
+    cur.execute(MATCH_SQL)
     found = question_files.load(DEMO, read_settings(DEMO))
     for q in found:
         if q.views:

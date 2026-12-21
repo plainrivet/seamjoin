@@ -26,9 +26,8 @@ the old views, or, if the SELECT needs one that is not built yet, says to run th
 may not replace or drop a view that was built before it (the sync refuses, naming file and view).
 Limits: a parameter is a bound integer, so where a column name or an ORDER BY position stands it
 is a constant that nothing here detects; the author of a file is trusted, the MCP role's rights
-(business only, read-only) are what bound a file. The sync role sees more than the MCP role, so
-the check does not prove the MCP role may read what a SELECT reads; a file edited after the
-sync is caught only by the check at each call.
+(business only, read-only) are what bound a file. The sync refuses a SELECT that names a table or
+view outside `business`; a file edited after the sync is caught only by the check at each call.
 """
 
 import keyword
