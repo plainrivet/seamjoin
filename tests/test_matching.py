@@ -724,9 +724,13 @@ def test_the_demo_folder_with_both_sources_links_people(
         assert sorted(c for (c,) in read) == sorted(
             ["id", "changed_at", "client_name", "phone", "email", "starts_at", "type", "status"]
         )
-        # the build order: translation of the sources, the visits, the matching, the questions
+        # the build order: translation of the sources, the visits, the matching, the questions' views
         names = list(layers.sql_texts(load_config(env)))
-        assert names == ["hubspot", "postgres", "translate/visits.sql", "match", "business"]
+        assert names == [
+            "hubspot", "postgres", "translate/visits.sql", "match", "business",
+            "questions/missed_visits.sql", "questions/repair_then_deal.sql",
+            "questions/repeat_repairs.sql", "questions/stuck_deals.sql",
+        ]  # fmt: skip
         # the MCP role reads neither the links nor their keys
         for relation in ("core.person_links", "core.match_keys", "core.visits", "core.people"):
             with pytest.raises(errors.InsufficientPrivilege):

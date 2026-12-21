@@ -99,7 +99,12 @@ SOURCE = {"HubSpot deals": "hubspot", "Bookings visits": "postgres"}
 
 
 def both(tmp_path: Path) -> Any:
-    return build_server(folder_with(tmp_path, DEMO, deals_and_visits=(SQL, TOML)))
+    """The demo's two sources, with stale_deals and one question over both."""
+    folder = folder_with(tmp_path, DEMO, deals_and_visits=(SQL, TOML))
+    for path in (folder / "questions").iterdir():
+        if path.stem not in ("stale_deals", "deals_and_visits"):
+            path.unlink()
+    return build_server(folder)
 
 
 def describe(target: Any, **args: Any) -> Any:

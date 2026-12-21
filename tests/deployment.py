@@ -2,7 +2,7 @@
 
 The demo reads two sources. Most tests need HubSpot only, and a sync of the bookings database
 would add a second database to each: they use `hubspot_only()`, the demo's own seamjoin.toml cut
-before its [postgres] section and without translate/ (its questions/ is kept). The tests that need both use DEMO.
+before its [postgres] section and without translate/ (of its questions/ only stale_deals is kept). The tests that need both use DEMO.
 """
 
 import atexit
@@ -31,7 +31,9 @@ def hubspot_only() -> Path:
     atexit.register(shutil.rmtree, folder, ignore_errors=True)
     (folder / "seamjoin.toml").write_text(kept.rstrip() + "\n")
     shutil.copy(DEMO / ".gitignore", folder / ".gitignore")
-    shutil.copytree(DEMO / "questions", folder / "questions")  # stale_deals reads HubSpot only
+    (folder / "questions").mkdir()
+    for suffix in (".sql", ".toml"):  # stale_deals reads HubSpot only: the others need the visits
+        shutil.copy(DEMO / "questions" / f"stale_deals{suffix}", folder / "questions")
     return folder
 
 

@@ -1,0 +1,103 @@
+# The tool `missed_visits`: its description reaches the model as written here.
+description = '''
+How many visits were missed or cancelled in one week (Monday 00:00 to Sunday 24:00 of the
+business time zone), as of the last finished sync check (data_as_of): in all, for how many the
+client has an open HubSpot deal, how many are of an ambiguous client, how many of a client no
+HubSpot contact matches. Does not answer why a visit was missed, or anything about names, phones
+or addresses.
+
+`weeks_ago` is 0 by default: the week that data_as_of falls in, the whole week; 1 is the week
+before. A missed visit counts only once its start is not after data_as_of; a cancelled visit counts
+wherever it falls in the week. One row, each count with up to 20 visit ids (the earliest ones; a
+count above 20 means the list is cut). The rest of the total are
+visits of a client with one HubSpot contact and no open deal found. A client is ambiguous when two or
+more HubSpot contacts share its phone or e-mail: ambiguous_candidate_ids names up to 20 of those
+contacts; such a visit is counted once, and never under with_open_deal. no_contact counts the
+visits of a client no HubSpot contact matches (a visit whose phone nobody in HubSpot has is not
+tried by e-mail): they may have a deal that is not found. A deal counts as open by its stage now,
+if it was created by data_as_of; only deals linked to the client's own contact are seen,
+not those of a duplicate contact. Every number in an answer should come from this output, not from counting the ids.'''
+
+[parameters.weeks_ago]
+type = "integer"
+default = 0
+min = 0
+max = 520
+description = "0 is the week of data_as_of; 1 the week before it, and so on."
+
+[[sources]]
+source = "hubspot"
+object = "deals"
+name = "HubSpot"
+noun = "deal"
+
+[[sources]]
+source = "hubspot"
+object = "contacts"
+name = "HubSpot"
+noun = "contact"
+
+[[sources]]
+source = "postgres"
+object = "visits"
+name = "Bookings"
+noun = "visit"
+
+[output]
+rows = "weeks"
+item = "MissedVisits"
+
+[[output.fields]]
+name = "week_starts_at"
+type = "time"
+description = "Monday 00:00 of the week, on the business time zone's clock, shown in UTC."
+
+[[output.fields]]
+name = "week_ends_at"
+type = "time"
+description = "The next Monday 00:00 (exclusive), in UTC."
+
+[[output.fields]]
+name = "total_visits"
+type = "integer"
+description = "Visits of the week with status missed (started by data_as_of) or cancelled."
+
+[[output.fields]]
+name = "total_visit_ids"
+type = "text_list"
+description = "Up to 20 of them, the earliest first."
+
+[[output.fields]]
+name = "with_open_deal"
+type = "integer"
+description = "Of them, those whose client (matched to one HubSpot contact) has an open deal."
+
+[[output.fields]]
+name = "with_open_deal_visit_ids"
+type = "text_list"
+description = "Up to 20 of them, the earliest first."
+
+[[output.fields]]
+name = "ambiguous"
+type = "integer"
+description = "Of them, those whose client matches two or more HubSpot contacts."
+
+[[output.fields]]
+name = "ambiguous_visit_ids"
+type = "text_list"
+description = "Up to 20 of them, the earliest first."
+
+[[output.fields]]
+name = "ambiguous_candidate_ids"
+type = "text_list"
+description = "Up to 20 distinct HubSpot contacts those visits may belong to."
+
+[[output.fields]]
+name = "no_contact"
+type = "integer"
+description = "Of them, those whose client no HubSpot contact matches: a deal for them is not found."
+
+[[output.fields]]
+name = "no_contact_visit_ids"
+type = "text_list"
+description = "Up to 20 of them, the earliest first."

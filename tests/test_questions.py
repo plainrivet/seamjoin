@@ -90,7 +90,9 @@ def test_a_good_pair_loads(tmp_path: Path) -> None:
 
 
 def test_the_demo_questions_load_and_no_folder_is_no_question(tmp_path: Path) -> None:
-    assert [q.name for q in questions.load(DEMO, read_settings(DEMO))] == ["stale_deals"]
+    assert [q.name for q in questions.load(DEMO, read_settings(DEMO))] == [
+        "missed_visits", "repair_then_deal", "repeat_repairs", "stale_deals", "stuck_deals",
+    ]  # fmt: skip
     assert questions.load(tmp_path, SETTINGS) == []
 
 
