@@ -1,8 +1,11 @@
 """The `core` and `business` layers: views over `raw` and `meta`.
 
 Built in this order: each configured connector's `core.sql`, then the deployment's
-`translate/*.sql` by file name, then `business.sql`. Translate files may create views in `core`
-only: any other relation they create is an error naming it. The sync rebuilds the layers only
+`translate/*.sql` by file name, then `match.sql` (which links people between the sources and
+reads `core.people` and `core.visits`: it is built only for a deployment that configures both
+HubSpot and Postgres, so a deployment with one source builds as before), then `business.sql`.
+Translate files may create views in `core` only: any other relation they create is an error
+naming it. The sync rebuilds the layers only
 when any of that SQL changed (a new seamjoin version, an edited file in the deployment): the
 hash of every name and text is kept in meta.layers. Views read `raw` live, so a sync that
 changes no SQL needs no lock on them, and a reader that holds a transaction open does not stop
@@ -18,6 +21,8 @@ import hashlib
 from importlib.resources import files
 from typing import Any
 
+import psycopg2  # type: ignore[import-untyped]
+
 from seamjoin.config import Config, ConfigError
 from seamjoin.connectors import configured
 from seamjoin.meta import ensure_schema
@@ -31,6 +36,8 @@ def sql_texts(config: Config) -> dict[str, str]:
     texts = {c.NAME: files(c).joinpath("core.sql").read_text() for c in configured(config.settings)}
     for path in sorted((config.deployment / "translate").glob("*.sql")):
         texts[f"translate/{path.name}"] = path.read_text()
+    if {"hubspot", "postgres"} <= {c.NAME for c in configured(config.settings)}:
+        texts["match"] = files(__package__).joinpath("match.sql").read_text()
     texts["business"] = files(__package__).joinpath("business.sql").read_text()
     return texts
 
@@ -57,7 +64,15 @@ def build(conn: Any, texts: dict[str, str]) -> bool:
             ensure_schema(cur, schema)
         for name, text in texts.items():
             before = _relations(cur) if name.startswith("translate/") else None
-            cur.execute(text)
+            try:
+                cur.execute(text)
+            except psycopg2.ProgrammingError as e:
+                if name != "match":
+                    raise
+                raise ConfigError(
+                    "matching people needs a view core.visits (visit_id, phone text, email text)"
+                    f" from the deployment's translate/*.sql: {str(e).splitlines()[0]}"
+                ) from e
             if before is not None:
                 wrong = sorted(
                     f"{schema}.{rel}"

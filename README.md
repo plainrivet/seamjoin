@@ -17,6 +17,9 @@ The demo bookings database (field visits of the same fictional company) comes fr
 The demo deployment reads it: set `SEAMJOIN_BOOKINGS_URL` (the variable `examples/demo/seamjoin.toml` names; a
 sync without it stops with `missing setting: SEAMJOIN_BOOKINGS_URL`) to that database, for the local container
 `postgresql://seamjoin:seamjoin_local@127.0.0.1:56432/seamjoin_bookings` (the password is for that container only).
+People are matched between the two sources in SQL (`src/seamjoin/layers/match.sql`, `core.person_links`): the key is
+the phone in international form, else the email; a name is never a key. With both sources configured, the folder's
+`translate/*.sql` must define `core.visits` with at least `visit_id`, `phone` and `email` (see `examples/demo/translate`).
 `raw` then holds the clients' names, phones and emails in plain text. Give the sync a role that can only read the
 client's database.
 
