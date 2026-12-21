@@ -23,6 +23,7 @@ from seamjoin.demo.company import (
     CLOSED_BOUNDARY_DEAL_ID,
     CLOSED_STAGES,
     CONTACTS,
+    DUPLICATE_CONTACTS,
     NOTES,
     OPEN_STAGES,
     RANDOM_DEALS,
@@ -119,7 +120,7 @@ def test_times_and_stages(company: Company) -> None:
 
 
 def test_contacts_and_phones(company: Company) -> None:
-    assert len(company.contacts) == CONTACTS
+    assert len(company.contacts) == CONTACTS + DUPLICATE_CONTACTS
     assert len(company.deals) == RANDOM_DEALS + 5
     assert len(company.notes) == NOTES
     assert sum(1 for c in company.contacts if c.phone is None and c.email) >= 5
@@ -127,9 +128,14 @@ def test_contacts_and_phones(company: Company) -> None:
     phones = [c.phone for c in company.contacts if c.phone]
     for name, pattern in PHONE_FORMATS.items():
         assert any(re.fullmatch(pattern, p) for p in phones), name
-    # Duplicate phones would make an ambiguous match by accident; the demo seed has none.
-    digits = [re.sub(r"\D", "", p)[-7:] for p in phones]
+    # The only repeated phones and emails are the duplicate contacts added on purpose, which are
+    # the last ones; a repeat anywhere else would make an ambiguous match by accident.
+    originals = company.contacts[:CONTACTS]
+    digits = [re.sub(r"\D", "", c.phone)[-7:] for c in originals if c.phone]
     assert len(digits) == len(set(digits))
+    keys = [re.sub(r"\D", "", c.phone)[-7:] if c.phone else c.email for c in company.contacts]
+    assert len(keys) - len(set(keys)) == DUPLICATE_CONTACTS
+    assert all(d.contact_id in {c.id for c in originals} for d in company.deals)
     emails = [c.email for c in company.contacts if c.email] + [m.email for m in company.managers]
     assert all(e.endswith(("@example.com", "@example.org")) for e in emails)
 

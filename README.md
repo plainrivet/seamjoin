@@ -12,6 +12,9 @@ HubSpot's documentation only: rate limits and the 429 response (the documentatio
 `Retry-After`, so the emulator can answer with or without it). A check that had no live records to
 compare is reported as skipped, not passed.
 
+The demo bookings database (field visits of the same fictional company) comes from `src/seamjoin/demo/bookings.py`;
+`python -m seamjoin.demo.bookings_db` creates and fills it as its own database (`seamjoin_bookings`) in the local Docker Postgres.
+
 `seamjoin sync | serve | status --deployment <folder>` (or `SEAMJOIN_DEPLOYMENT=<folder>`). The folder is
 the client's own: `seamjoin.toml` (sources and their fields; secrets only as names of environment variables),
 `translate/*.sql`, and a `.env` that its `.gitignore` excludes. `examples/demo` is the demo deployment.
