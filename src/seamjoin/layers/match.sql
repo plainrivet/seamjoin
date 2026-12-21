@@ -78,6 +78,7 @@ CROSS JOIN LATERAL (
 --               same key; a visit with no key is a client of its own. It changes when that visit
 --               is deleted.
 --   person_id   the contact (core.people), NULL for state `none`.
+--   phone_last_four  of the visit's phone when it is one by the rules above, else NULL.
 --   state       unambiguous: exactly one contact has the key, for any number of visits;
 --               ambiguous: two or more do, one row per candidate, none chosen;
 --               none: the visit has no key, or no contact has it.
@@ -90,11 +91,11 @@ WITH contacts AS (
     WHERE person_id IS NOT NULL AND key IS NOT NULL
 ),
 links AS (
-    SELECT v.visit_id, v.key, c.person_id,
+    SELECT v.visit_id, v.key, right(v.phone_key, 4) AS phone_last_four, c.person_id,
            CASE WHEN c.person_id IS NULL THEN 'none'
                 WHEN c.candidates = 1 THEN 'unambiguous'
                 ELSE 'ambiguous' END AS state
-    FROM (SELECT visit_id, coalesce(phone_key, email_key) AS key
+    FROM (SELECT visit_id, phone_key, coalesce(phone_key, email_key) AS key
           FROM core.match_keys WHERE visit_id IS NOT NULL) v
     LEFT JOIN contacts c ON c.key = v.key
 )
@@ -103,15 +104,15 @@ SELECT visit_id,
            PARTITION BY CASE WHEN state = 'unambiguous' THEN 'contact:' || person_id
                              ELSE coalesce(key, 'visit:' || visit_id) END
            ORDER BY length(visit_id), visit_id) AS client_id,
-       person_id, state
+       person_id, state, phone_last_four
 FROM links;
 
--- One row per client, so that a count of clients does not count an ambiguous one per candidate.
---   person_id   the contact when the state is unambiguous, else NULL.
---   candidates  the contacts it may be when the state is ambiguous, else NULL.
-CREATE VIEW core.clients AS
-SELECT client_id, state,
-       min(person_id) FILTER (WHERE state = 'unambiguous') AS person_id,
-       array_agg(DISTINCT person_id) FILTER (WHERE state = 'ambiguous') AS candidates
+-- One row per visit, so that a count of visits or clients does not count an ambiguous one once per
+-- candidate. The visits of one client all have the same state and the same contacts.
+--   contacts  the contacts (core.people) the client is or may be: one, the candidates, or none.
+CREATE VIEW core.visit_clients AS
+SELECT visit_id, client_id, state, phone_last_four,
+       coalesce(array_agg(person_id ORDER BY person_id) FILTER (WHERE person_id IS NOT NULL),
+                ARRAY[]::text[]) AS contacts
 FROM core.person_links
-GROUP BY client_id, state;  -- a client has one state: its visits share a key or a contact
+GROUP BY visit_id, client_id, state, phone_last_four;
