@@ -15,13 +15,13 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from deployment import server
 from mcp import Client
 from test_layers import MCP_URL, admin, config, run, state  # noqa: F401 - fixtures
 from test_mcp_server import stale
 
 from evals import harness
 from seamjoin.config import Config
-from seamjoin.mcp import server as srv
 
 pytestmark = [pytest.mark.eval, pytest.mark.db]
 RESULTS = Path(__file__).parents[1] / "evals" / "results"
@@ -62,7 +62,7 @@ def test_eval_run(config: Config, admin: Any, monkeypatch: pytest.MonkeyPatch) -
         (original,) = cur.fetchone()
 
     async def go() -> None:
-        async with Client(srv.server) as mcp:  # the admin fixture drops raw on the next test
+        async with Client(server()) as mcp:  # the admin fixture drops raw on the next test
             for case in spec["cases"]:
                 set_name(spec["inject"] if case.get("inject") else original)
                 days = case.get("days", 30)

@@ -842,6 +842,7 @@ def test_a_deployment_from_before_links_gets_every_deals_links(
         earlier.setattr(hubspot, "deals_to_link", lambda _: [])
         earlier.setattr(hubspot, "drop_orphan_links", lambda _: None)
         earlier.setattr(sync.layers, "build", lambda *_: False)  # its views read the new table
+        earlier.setattr(sync.layers, "check_questions", lambda *_: None)  # which read the views
         run(config)
     with conn.cursor() as cur:
         cur.execute("SELECT to_regclass('raw.hubspot_deal_contacts')")

@@ -53,3 +53,5 @@ markers = [
 [tool.ruff.lint.per-file-ignores]
 # fixtures shared from test_layers: pytest injects them by parameter name
 "tests/test_mcp_server.py" = ["F811"]
+"tests/test_question_engine.py" = ["F811"]
+"tests/test_question_sources.py" = ["F811"]

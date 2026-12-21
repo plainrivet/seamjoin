@@ -12,12 +12,12 @@ from typing import Any
 import pytest
 import test_eval_run
 from anthropic.types import Message
+from deployment import server
 from mcp import Client
 from test_layers import MCP_URL, admin, config, run, state  # noqa: F401 - fixtures
 
 from evals import harness
 from seamjoin.config import Config
-from seamjoin.mcp import server as srv
 
 AS_OF = "2026-12-01T00:00:00Z"
 REF: dict[str, Any] = {
@@ -287,13 +287,13 @@ def test_the_loop_runs_the_real_tool_and_returns_its_output(
         return reply([{"type": "text", "text": text}], "end_turn")
 
     async def go() -> tuple[harness.Transcript, dict[str, Any]]:
-        async with Client(srv.server) as mcp:
+        async with Client(server()) as mcp:
             t = await harness.converse(create, mcp, "claude-opus-5-5", "Which deals are stale?")
             ref = (await mcp.call_tool("stale_deals", {"days": 30})).structured_content
             return t, ref
 
     t, ref = asyncio.run(go())
-    assert seen[0]["system"] == srv.server.instructions
+    assert seen[0]["system"] == server().instructions
     assert [s["name"] for s in seen[0]["tools"]] == ["stale_deals"]
     assert t.calls == [{"tool": "stale_deals", "days": 30}]
     assert t.stop_reason == "end_turn" and (t.input_tokens, t.output_tokens) == (200, 20)
@@ -321,7 +321,7 @@ def test_a_model_that_keeps_calling_stops_at_the_turn_limit(
     use = {"type": "tool_use", "id": "tu_1", "name": "stale_deals", "input": {"days": 30}}
 
     async def go() -> harness.Transcript:
-        async with Client(srv.server) as mcp:
+        async with Client(server()) as mcp:
             return await harness.converse(
                 lambda **_: reply([use], "tool_use"), mcp, "claude-opus-5-5", "?"
             )
@@ -342,7 +342,7 @@ def test_a_tool_error_is_counted(config: Config, monkeypatch: pytest.MonkeyPatch
     ])  # fmt: skip
 
     async def go() -> harness.Transcript:
-        async with Client(srv.server) as mcp:
+        async with Client(server()) as mcp:
             return await harness.converse(lambda **_: next(replies), mcp, "claude-opus-5-5", "?")
 
     t = asyncio.run(go())
@@ -353,7 +353,7 @@ def test_a_cut_off_reply_runs_no_tool() -> None:
     use = {"type": "tool_use", "id": "tu_1", "name": "stale_deals", "input": {"days": 30}}
 
     async def go() -> harness.Transcript:
-        async with Client(srv.server) as mcp:  # lists tools only: no database is reached
+        async with Client(server()) as mcp:  # lists tools only: no database is reached
             return await harness.converse(
                 lambda **_: reply([{"type": "text", "text": "Let me"}, use], "max_tokens"),
                 mcp, "claude-opus-5-5", "?",

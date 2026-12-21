@@ -22,7 +22,7 @@ from typing import Any
 
 import psycopg2  # type: ignore[import-untyped]
 import pytest
-from deployment import demo_config, hubspot_only
+from deployment import demo_config, hubspot_only, server
 from mcp import Client
 from testdb import ADMIN_URL, MCP, SYNC, url
 
@@ -38,7 +38,6 @@ from seamjoin.demo.company import (
     generate,
 )
 from seamjoin.demo.hubspot import HubSpotState, serve
-from seamjoin.mcp import server as srv
 from seamjoin.roles import setup
 
 pytestmark = pytest.mark.db
@@ -83,7 +82,7 @@ def tool(monkeypatch: pytest.MonkeyPatch, db_url: str | None, **args: Any) -> st
         monkeypatch.setenv("SEAMJOIN_MCP_DB_URL", db_url)
 
     async def go() -> Any:
-        async with Client(srv.server) as c:
+        async with Client(server()) as c:
             return await c.call_tool("stale_deals", args)
 
     out = asyncio.run(go())

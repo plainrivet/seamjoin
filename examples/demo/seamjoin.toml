@@ -1,7 +1,8 @@
 # The demo deployment: the emulated HubSpot and the demo bookings database (src/seamjoin/demo).
 # A client's folder has the same shape: this file, translate/*.sql (views in `core`, built after each source's own translation),
-# and a .env that .gitignore excludes. Secrets are never written here: only the names of the
-# environment variables that hold them.
+# questions/ (one <name>.sql and <name>.toml per question the server answers), and a .env that
+# .gitignore excludes. Secrets are never written here: only the names of the environment
+# variables that hold them.
 
 [hubspot]
 token_env = "SEAMJOIN_HUBSPOT_TOKEN"

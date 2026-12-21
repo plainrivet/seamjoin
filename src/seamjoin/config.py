@@ -77,17 +77,22 @@ def named(settings: Any) -> set[str]:
     return set()
 
 
-def load(env: Mapping[str, str]) -> Config:
-    deployment = folder(env)
-    if not env.get("SEAMJOIN_DB_URL", "").strip():
-        raise ConfigError("missing setting: SEAMJOIN_DB_URL")
+def read_settings(deployment: Path) -> dict[str, Any]:
+    """The folder's seamjoin.toml as read. The MCP server reads it too, and has no SEAMJOIN_DB_URL."""
     toml = deployment / "seamjoin.toml"
     try:
-        settings = tomllib.loads(toml.read_text())
+        return tomllib.loads(toml.read_text())
     except OSError:
         raise ConfigError(f"cannot read {toml}") from None
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"{toml}: {e}") from None
+
+
+def load(env: Mapping[str, str]) -> Config:
+    deployment = folder(env)
+    if not env.get("SEAMJOIN_DB_URL", "").strip():
+        raise ConfigError("missing setting: SEAMJOIN_DB_URL")
+    settings = read_settings(deployment)
     names = named(settings)
     return Config(
         db_url=env["SEAMJOIN_DB_URL"].strip(),

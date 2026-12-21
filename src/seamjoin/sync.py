@@ -14,7 +14,7 @@ import dlt
 import psycopg2  # type: ignore[import-untyped]  # no stubs: not downloading types-psycopg2
 
 from seamjoin import layers
-from seamjoin.config import Config, add_env_file, load
+from seamjoin.config import Config, ConfigError, add_env_file, load
 from seamjoin.connectors import configured
 from seamjoin.meta import Run, ensure_schema, record
 
@@ -74,8 +74,14 @@ def run(config: Config, *, now_ms: int | None = None, **clients: Any) -> list[Ru
         # After every connector, meta already says what raw holds (links aside, see above), and a failed layer rebuild keeps
         # the old views, which read raw live: such a failure leaves only the exit code (on the
         # very first sync there are no views yet, and the tool says no sync has finished).
-        with closing(psycopg2.connect(config.db_url)) as conn:
-            layers.build(conn, layers.sql_texts(config))
+        try:
+            with closing(psycopg2.connect(config.db_url)) as conn:
+                layers.build(conn, layers.sql_texts(config))
+                layers.check_questions(conn, config)
+        except ConfigError as e:  # the exit code is the same; the operator learns the load is done
+            raise ConfigError(
+                f"the data was loaded, but the views or questions need a fix: {e}"
+            ) from e
         return runs
     finally:
         guard.close()

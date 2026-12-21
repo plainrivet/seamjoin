@@ -3,9 +3,11 @@
 Built in this order: each configured connector's `core.sql`, then the deployment's
 `translate/*.sql` by file name, then `match.sql` (which links people between the sources and
 reads `core.people` and `core.visits`: it is built only for a deployment that configures both
-HubSpot and Postgres, so a deployment with one source builds as before), then `business.sql`.
-Translate files may create views in `core` only: any other relation they create is an error
-naming it. The sync rebuilds the layers only
+HubSpot and Postgres, so a deployment with one source builds as before), then `business.sql`, then
+the views of `questions/*.sql` by file name (the part before the marker, see seamjoin.questions).
+Translate files may create views in `core` only, question files in `business` only: any other
+relation they create is an error naming it. After the build, on every sync, `check_questions` runs
+each question's SELECT once (see seamjoin.questions). The sync rebuilds the layers only
 when any of that SQL changed (a new seamjoin version, an edited file in the deployment): the
 hash of every name and text is kept in meta.layers. Views read `raw` live, so a sync that
 changes no SQL needs no lock on them, and a reader that holds a transaction open does not stop
@@ -18,17 +20,22 @@ recreated views keep them.
 """
 
 import hashlib
+from datetime import UTC, datetime
 from importlib.resources import files
 from typing import Any
 
 import psycopg2  # type: ignore[import-untyped]
 
+from seamjoin import questions
 from seamjoin.config import Config, ConfigError
 from seamjoin.connectors import configured
 from seamjoin.meta import ensure_schema
+from seamjoin.questions import AS_OF
 
 SCHEMAS = ("core", "business")
 LOCK_TIMEOUT = "30s"  # an estimate: stale-deals reads take milliseconds
+# Files whose views are checked after they run: the only schema each may create views in.
+VIEW_SCHEMA = {"translate/": "core", "questions/": "business"}
 
 
 def sql_texts(config: Config) -> dict[str, str]:
@@ -39,6 +46,9 @@ def sql_texts(config: Config) -> dict[str, str]:
     if {"hubspot", "postgres"} <= {c.NAME for c in configured(config.settings)}:
         texts["match"] = files(__package__).joinpath("match.sql").read_text()
     texts["business"] = files(__package__).joinpath("business.sql").read_text()
+    for q in questions.load(config.deployment, config.settings):
+        if q.views:
+            texts[f"questions/{q.name}.sql"] = q.views
     return texts
 
 
@@ -63,36 +73,84 @@ def build(conn: Any, texts: dict[str, str]) -> bool:
         for schema in SCHEMAS:
             ensure_schema(cur, schema)
         for name, text in texts.items():
-            before = _relations(cur) if name.startswith("translate/") else None
+            only = next((s for prefix, s in VIEW_SCHEMA.items() if name.startswith(prefix)), None)
+            before = _relations(cur) if only else None
             try:
                 cur.execute(text)
-            except psycopg2.ProgrammingError as e:
-                if name != "match":
+            except psycopg2.Error as e:
+                if name.startswith("questions/"):
+                    raise ConfigError(f"{name}: {str(e).splitlines()[0]}") from e
+                if name != "match" or not isinstance(e, psycopg2.ProgrammingError):
                     raise
                 raise ConfigError(
                     "matching people needs a view core.visits (visit_id, phone text, email text)"
                     f" from the deployment's translate/*.sql: {str(e).splitlines()[0]}"
                 ) from e
             if before is not None:
+                after = _relations(cur)
+                lost = sorted(
+                    f"{key[0]}.{key[1]}" for key, d in before.items() if after.get(key) != d
+                )
+                if lost:
+                    raise ConfigError(
+                        f"{name} changed or dropped {lost}, which existed before it ran"
+                    )
                 wrong = sorted(
                     f"{schema}.{rel}"
-                    for schema, rel, kind in _relations(cur) - before
-                    if schema != "core" or kind != "v"
+                    for schema, rel, kind in after.keys() - before.keys()
+                    if schema != only or kind != "v"
                 )
                 if wrong:
-                    raise ConfigError(f"{name} may create views in core only; it created {wrong}")
+                    raise ConfigError(f"{name} may create views in {only} only; it created {wrong}")
         cur.execute("DELETE FROM meta.layers")
         cur.execute("INSERT INTO meta.layers VALUES (%s)", (digest,))
     conn.commit()
     return True
 
 
-def _relations(cur: Any) -> set[tuple[str, str, str]]:
-    """(schema, name, kind) of every relation outside Postgres's own schemas."""
+def _relations(cur: Any) -> dict[tuple[str, str, str], str]:
+    """(schema, name, kind) of every relation outside Postgres's own schemas, to its definition
+    (a view's SELECT; empty for anything else)."""
     cur.execute(
-        "SELECT n.nspname, c.relname, c.relkind::text FROM pg_class c"
-        " JOIN pg_namespace n ON n.oid = c.relnamespace"
+        "SELECT n.nspname, c.relname, c.relkind::text,"
+        " CASE WHEN c.relkind IN ('v', 'm') THEN pg_get_viewdef(c.oid) ELSE '' END"
+        " FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace"
         " WHERE n.nspname NOT IN ('pg_catalog', 'information_schema')"
         " AND n.nspname NOT LIKE 'pg\\_toast%' AND n.nspname NOT LIKE 'pg\\_temp%'"
     )
-    return set(cur.fetchall())
+    return {(s, r, k): d for s, r, k, d in cur.fetchall()}
+
+
+def check_questions(conn: Any, config: Config) -> None:
+    """Every question's SELECT, on every sync after the layers are built: run with the default
+    parameters and the time now, as `LIMIT 0` in a transaction that is rolled back (LIMIT 0 plans
+    the query and runs none of it: a failure at run time is not found). A
+    database error, or a column that is not a declared field (extra, missing, repeated), is a
+    ConfigError naming the file and, for an error, the first line of Postgres's message (it may
+    quote a value only for a SELECT that casts data; this runs on the sync's own log). The sync
+    role sees more than the MCP role: this does not prove the MCP role may read what the SELECT
+    reads (its rights come from default privileges on `business`)."""
+    for q in questions.load(config.deployment, config.settings):
+        args = {AS_OF: datetime.now(UTC)} | {n: p.default for n, p in q.spec.parameters.items()}
+        try:
+            with conn.cursor() as cur:
+                cur.execute(f"SELECT * FROM ({q.select}\n) q LIMIT 0", args)
+                got = [d.name for d in cur.description]
+        except Exception as e:
+            raise ConfigError(f"questions/{q.name}.sql: {str(e).splitlines()[0]}") from e
+        finally:
+            conn.rollback()
+        declared = [f.name for f in q.spec.output.fields]
+        for name in sorted(set(got)):
+            problem = (
+                f"returns {name} twice" if got.count(name) > 1
+                else f"returns {name}, which questions/{q.name}.toml does not declare"
+                if name not in declared else ""
+            )  # fmt: skip
+            if problem:
+                raise ConfigError(f"questions/{q.name}.sql: {problem}")
+        for name in declared:
+            if name not in got:
+                raise ConfigError(
+                    f"questions/{q.name}.toml: declares {name}, which its SELECT does not return"
+                )

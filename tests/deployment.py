@@ -2,7 +2,7 @@
 
 The demo reads two sources. Most tests need HubSpot only, and a sync of the bookings database
 would add a second database to each: they use `hubspot_only()`, the demo's own seamjoin.toml cut
-before its [postgres] section and without translate/. The tests that need both use DEMO.
+before its [postgres] section and without translate/ (its questions/ is kept). The tests that need both use DEMO.
 """
 
 import atexit
@@ -11,7 +11,10 @@ import shutil
 import tempfile
 from pathlib import Path
 
+from mcp.server.mcpserver import MCPServer
+
 from seamjoin.config import Config, load
+from seamjoin.mcp.server import build_server
 
 DEMO = Path(__file__).parent.parent / "examples" / "demo"
 POSTGRES_SECTION = "\n[postgres]\n"  # the demo's toml keeps it after every HubSpot section
@@ -28,7 +31,14 @@ def hubspot_only() -> Path:
     atexit.register(shutil.rmtree, folder, ignore_errors=True)
     (folder / "seamjoin.toml").write_text(kept.rstrip() + "\n")
     shutil.copy(DEMO / ".gitignore", folder / ".gitignore")
+    shutil.copytree(DEMO / "questions", folder / "questions")  # stale_deals reads HubSpot only
     return folder
+
+
+@functools.cache
+def server() -> MCPServer:
+    """The MCP server of the HubSpot-only demo folder: its one question, stale_deals."""
+    return build_server(hubspot_only())
 
 
 def demo_config(

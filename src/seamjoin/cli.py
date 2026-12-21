@@ -12,8 +12,8 @@ from seamjoin.config import FOLDER, ConfigError, add_env_file, load
 from seamjoin.sync import SyncAlreadyRunning
 
 HELP = f"""\
-The deployment folder holds seamjoin.toml, translate/*.sql and a .env file that its .gitignore
-excludes. Give it with --deployment or {FOLDER}. Variables in <folder>/.env are used only when
+The deployment folder holds seamjoin.toml, translate/*.sql, questions/ and a .env file that its
+.gitignore excludes. Give it with --deployment or {FOLDER}. Variables in <folder>/.env are used only when
 the environment does not already set (or sets empty): a variable set in the environment wins.
 
 Exit codes: 0 done and every check ok; 1 a check not ok, the database cannot be reached, or any
@@ -32,8 +32,8 @@ ORDER BY r.source, r.object, r.id DESC
 """
 REFUSAL = "SELECT finished_at FROM meta.sync_runs WHERE object = 'sync' ORDER BY id DESC LIMIT 1"
 NOT_STORED = (
-    "Not stored: a failure while rebuilding the views leaves only the sync's exit code and its "
-    "log. Also: a failure while reading deal-contact links is shown as failed, but the data-as-of "
+    "Not stored: a failure while rebuilding the views or checking the questions leaves only the "
+    "sync's exit code and its log. Also: a failure while reading deal-contact links is shown as failed, but the data-as-of "
     "time shown is that of the last check, which does not cover the links."
 )
 

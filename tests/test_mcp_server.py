@@ -13,6 +13,7 @@ from typing import Any
 
 import psycopg2  # type: ignore[import-untyped]
 import pytest
+from deployment import server
 from mcp import Client
 from test_layers import (  # noqa: F401 - fixtures
     ADMIN_URL,
@@ -44,7 +45,7 @@ def mcp_url(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def call(**args: Any) -> Any:
     async def go() -> Any:
-        async with Client(srv.server) as c:
+        async with Client(server()) as c:
             return await c.call_tool("stale_deals", args)
 
     return asyncio.run(go())
@@ -334,7 +335,7 @@ def test_client_text_is_cleaned_in_the_answer(config: Config, admin: Any) -> Non
 
 def test_text_fields_are_described_as_client_data() -> None:
     async def go() -> Any:
-        async with Client(srv.server) as c:
+        async with Client(server()) as c:
             return (await c.list_tools()).tools[0]
 
     t = asyncio.run(go())
