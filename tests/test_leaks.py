@@ -453,7 +453,7 @@ def test_no_booking_canary_leaves_through_logs_errors_audit_or_answers(
 # Everything the MCP role can read of the demo. A new view or column goes out to whoever has that
 # role: it is added here by hand, after asking whether it holds personal data.
 READABLE = {
-    "freshness": "source object as_of finished_at ok lost refused_empty_source error",
+    "freshness": "source object as_of finished_at ok lost refused_empty_source error definitions",
     "missed_visit_clients": "visit_id starts_at status match contacts",
     "missed_visit_open_deals": "person_id created_at",
     "open_deals": "deal_id deal_name stage_label manager_id manager_name last_changed_at",

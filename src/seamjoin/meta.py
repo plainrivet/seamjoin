@@ -4,7 +4,8 @@ of each source's object, and of the views built over the copy, says how the last
 Before a sync changes anything in `raw` it writes a row with `error` STARTED for every object it
 covers and for the views. Each row is followed by another only when that part is over: a
 connector's objects once everything it reads is in `raw` and checked, the views once they are
-rebuilt and the questions checked; `error` is then NULL, or the exception's class name. So a sync
+rebuilt and the questions checked; `error` is then NULL, or the exception's class name. A sync
+refused by its settings writes such a row for the views only: it has read nothing. So a sync
 stopped at any point leaves STARTED standing, and data as of a time means a finished read of the
 whole source. LATEST reads this state for the answers (as the view business.freshness) and for
 `seamjoin status`. A sync refused because another was running changed nothing: its row (REFUSED)
@@ -44,7 +45,7 @@ LATEST = f"""
 SELECT l.source, l.object, c.as_of, l.finished_at, l.ok, coalesce(c.lost, 0) AS lost,
        coalesce(c.refused_empty_source, false) AS refused_empty_source, l.error
 FROM (SELECT DISTINCT ON (source, object) * FROM meta.sync_runs
-      WHERE object <> '{REFUSED}' ORDER BY source, object, id DESC) l
+      WHERE (source, object) <> ('{OWN}', '{REFUSED}') ORDER BY source, object, id DESC) l
 LEFT JOIN LATERAL (
     SELECT r.as_of, r.lost, r.refused_empty_source FROM meta.sync_runs r
     WHERE (r.source, r.object) = (l.source, l.object) AND r.error IS NULL

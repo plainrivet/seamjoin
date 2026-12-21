@@ -25,6 +25,14 @@ def with_table(rows: Iterator[dict[str, Any]]) -> Iterator[Any]:
     yield from rows
 
 
+# Every row replaced by one DELETE and one INSERT in one transaction, both seen as a reader's
+# snapshot has it (read in dlt 1.33). dlt's own "replace" is not that: by default it empties the
+# table in a step of its own and fills it later, "insert-from-staging" empties it with TRUNCATE,
+# which a reader with an older snapshot sees as an empty table, and "staging-optimized" drops the
+# table, which the views over it forbid.
+WHOLE: Any = {"disposition": "merge", "strategy": "delete-insert", "destination_scope": "true"}
+
+
 def stages_or_stop(rows: Iterator[dict[str, Any]]) -> Iterator[dict[str, Any]]:
     """Deal stages replace the table, and a deal whose stage is missing counts as open: an empty
     stage list would turn every closed deal open. HubSpot refuses to delete a pipeline that holds
@@ -142,14 +150,14 @@ def resources(hub: HubSpot, upper_ms: int) -> list[DltResource]:
         with_table(hub.owners()),
         name="hubspot_owners",
         primary_key="id",
-        write_disposition="replace",
+        write_disposition=WHOLE,
         columns=columns({"id": "text", "first_name": "text", "last_name": "text"}),
     )
     stages = dlt.resource(
         stages_or_stop(hub.stages()),  # never empty: no table to create ahead
         name="hubspot_deal_stages",
         primary_key=("pipeline_id", "id"),
-        write_disposition="replace",
+        write_disposition=WHOLE,
         columns=columns(
             {
                 "pipeline_id": "text",

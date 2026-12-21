@@ -9,8 +9,9 @@ the emulated HubSpot, syncs examples/demo with the product's own sync and asks t
   somebody's, and the demo stops before it changes anything. Its databases are made anew on every
   run and stay after it, to look at.
 - A server that already answers at the port with the local password is used as it is, whichever
-  clone started it: Docker is not called. Docker is asked only to start, never to recreate, a
-  container of the demo's own: its Compose project name carries the port.
+  clone started it: Docker is not asked to start one. It is asked only to start, never to
+  recreate, a container of the demo's own: its Compose project name carries the port. While this
+  clone's container for the port exists, every run ends with how to remove it, however it ends.
 - The data is generated for the moment of the run, so it is as fresh as the answer says.
 - Role passwords are random, written nowhere and replaced by the next run.
 """
@@ -44,6 +45,7 @@ from seamjoin.demo.hubspot import HubSpotState, serve
 from seamjoin.pgerrors import reason
 
 ROOT = Path(__file__).parents[3]  # the clone: docker-compose.yml and examples/ are not packaged
+COMPOSE = ROOT / "docker-compose.yml"
 DEPLOYMENT = ROOT / "examples" / "demo"
 COMMAND = "uv run python -m seamjoin.demo"
 PREFIX = "seamjoin_demo"
@@ -87,13 +89,33 @@ def _elsewhere(port: int, password: str) -> str:
     return f"Give the demo a Postgres of its own: SEAMJOIN_PG_PORT={free} {COMMAND}"
 
 
-def local_postgres(port: int, password: str) -> tuple[str, str | None]:
-    """The server's URL, and the Compose project if this run started it. Variables and defaults
-    as in docker-compose.yml."""
-    url, project = _url(port, password), f"seamjoin-demo-{port}"
+def _project(port: int) -> str:
+    return f"seamjoin-demo-{port}"
+
+
+def _tell_removal(port: int) -> None:
+    """How to remove the container this clone's demo made for the port, running or stopped, if
+    Docker knows one. Docker absent, not running or silent: nothing is said."""
+    labels = {"project": _project(port), "project.config_files": str(COMPOSE)}
+    filters = [f"--filter=label=com.docker.compose.{k}={v}" for k, v in labels.items()]
+    try:
+        found = subprocess.run(["docker", "ps", "--all", "--quiet", *filters],
+                               capture_output=True, text=True, check=False, timeout=10)  # fmt: skip
+    except (OSError, subprocess.TimeoutExpired):
+        return
+    if found.stdout.strip():
+        print(
+            f"The demo's container for port {port} stays. To remove it with everything in it:\n"
+            f"  docker compose -p {_project(port)} down -v"
+        )
+
+
+def local_postgres(port: int, password: str) -> str:
+    """The server's URL. Variables and defaults as in docker-compose.yml."""
+    url = _url(port, password)
     if _answers(url):
         print(f"Postgres: using the one already running at 127.0.0.1:{port}")
-        return url, None
+        return url
     if _taken(port):
         raise DemoError(
             f"port {port} is in use by something that is not a ready seamjoin Postgres with the "
@@ -102,7 +124,7 @@ def local_postgres(port: int, password: str) -> tuple[str, str | None]:
     print("Starting Postgres in Docker (the first time it downloads the image)...", flush=True)
     try:
         done = subprocess.run(
-            ["docker", "compose", "-p", project, "-f", str(ROOT / "docker-compose.yml"),
+            ["docker", "compose", "-p", _project(port), "-f", str(COMPOSE),
              "up", "--detach", "--no-recreate", "postgres"],
             env={**os.environ, "SEAMJOIN_PG_PORT": str(port), "SEAMJOIN_PG_PASSWORD": password},
             capture_output=True, text=True, check=False,
@@ -121,7 +143,7 @@ def local_postgres(port: int, password: str) -> tuple[str, str | None]:
             )
         time.sleep(0.5)
     print(f"Postgres: started in Docker at 127.0.0.1:{port}")
-    return url, project
+    return url
 
 
 @contextmanager
@@ -290,6 +312,7 @@ def main() -> int:
     for name in ("NO_PROXY", "no_proxy"):  # the emulated HubSpot is on this machine
         kept = os.environ.get(name) or os.environ.get(name.swapcase())
         os.environ[name] = ",".join(filter(None, (kept, "127.0.0.1", "localhost")))
+    port = 0
     print("seamjoin demo: emulated HubSpot, invented people. No AI model is called, no key needed.")
     try:
         if not DEPLOYMENT.is_dir():
@@ -298,13 +321,7 @@ def main() -> int:
         if not (given.isdecimal() and 0 < int(given) < 65536):
             raise DemoError(f"SEAMJOIN_PG_PORT is {given!r}: set it to a port, 1 to 65535")
         port, password = int(given), os.environ.get("SEAMJOIN_PG_PASSWORD") or "seamjoin_local"
-        server_url, project = local_postgres(port, password)
-        run(server_url)
-        if project:
-            print(
-                f"The container keeps running at port {port}. To remove it with everything in it:\n"
-                f"  docker compose -p {project} down -v"
-            )
+        run(local_postgres(port, password))
     except BaseException as e:
         sys.stdout.flush()  # into a file or a pipe too, what was done stands before the error
         if _stopped(e):
@@ -318,6 +335,9 @@ def main() -> int:
         else:
             raise  # a defect: its traceback is what a report of it needs
         return 1
+    finally:
+        if port:
+            _tell_removal(port)
     return 0
 
 

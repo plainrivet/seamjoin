@@ -12,8 +12,9 @@ does not lift them. The session's time zone is the deployment's `timezone` (seam
 
 The engine, not the question file, adds to every answer "data as of" (over the question's sources,
 the earliest time of a sync that read the whole source) and a warning as its first field when a
-sync has started and not finished, the latest sync of any of the sources failed or could not
-rebuild the views or check the questions, the last check found lost records, or the source
+sync has started and not finished, the latest sync of any of the sources failed, was refused by
+its settings or could not rebuild the views or check the questions, the views were built from
+other files than the server started with, the last check found lost records, or the source
 returned an empty list (the state is kept by seamjoin.meta); the warning names the source when the
 question has several. A source that has never finished a sync is a refusal.
 The tool `describe` lists the questions of the folder (name, the description's first paragraph,
@@ -49,7 +50,7 @@ from pydantic import BaseModel, Field, create_model
 
 from seamjoin.config import ConfigError, add_env_file, folder, read_settings, timezone
 from seamjoin.meta import OWN, STARTED, VIEWS
-from seamjoin.questions import DESCRIBE, Column, Question, Source, load
+from seamjoin.questions import DESCRIBE, Column, Question, Source, fingerprint, load
 
 NO_SYNC = "No sync has finished yet, so there is no data. Run the sync first."
 TEXT_LIMIT = 200  # characters per text field: a deal name or a person's name, not a document
@@ -138,15 +139,17 @@ def connect(zone: str = "UTC") -> Any:
             # one snapshot for the freshness query and the SELECT: rows of a sync that has not
             # finished, which may be newer than data_as_of, come only with its warning
             r" -c default_transaction_isolation=repeatable\ read"
+            # compiling takes about a second of a large question here and saves nothing
+            " -c jit=off"
             f" -c timezone={zone}"  # days are whole days of this zone's clock, daylight saving too
         ),
     )
 
 
 VIEWS_KEY = (OWN, VIEWS)
-FRESHNESS = (
-    "SELECT source, object, as_of, lost, refused_empty_source, error FROM business.freshness"
-    " WHERE (source, object) IN %s"
+FRESHNESS = (  # to_jsonb: a view from before it had `definitions` gives NULL, not an error
+    "SELECT source, object, as_of, lost, refused_empty_source, error,"
+    " to_jsonb(f) ->> 'definitions' FROM business.freshness f WHERE (source, object) IN %s"
 )
 
 
@@ -175,6 +178,7 @@ def build_server(deployment: Path) -> QuestionServer:
     settings = read_settings(deployment)
     zone = timezone(settings)
     questions = load(deployment, settings)
+    own = fingerprint(deployment, settings)
     if not questions:
         raise ConfigError(f"{deployment / 'questions'}: no question (<name>.sql and <name>.toml)")
     names = list(dict.fromkeys(s.name for q in questions for s in q.spec.sources))
@@ -186,7 +190,7 @@ def build_server(deployment: Path) -> QuestionServer:
     )
     annotations = ToolAnnotations(read_only_hint=True, open_world_hint=False)
     server.add_tool(
-        _describe_tool(questions, zone),
+        _describe_tool(questions, zone, own),
         name=DESCRIBE,
         description="What seamjoin can answer (its questions, their parameters and sources) and how "
         "fresh each source is, with its warning. A question over several sources answers as of the "
@@ -197,7 +201,7 @@ def build_server(deployment: Path) -> QuestionServer:
     server.declared[DESCRIBE] = set()
     for q in questions:
         server.add_tool(
-            _tool(q, zone),
+            _tool(q, zone, own),
             name=q.name,
             description=q.spec.description,
             annotations=annotations,
@@ -219,9 +223,10 @@ def _model(name: str, fields: list[Column]) -> type[BaseModel]:
     return create_model(name, **made)
 
 
-def _tool(q: Question, zone: str) -> Callable[..., Any]:
+def _tool(q: Question, zone: str, own: str) -> Callable[..., Any]:
     """The function the SDK registers: its signature and annotations are set here from the
-    file, so the SDK builds the input schema and validates (type, range) before any query."""
+    file, so the SDK builds the input schema and validates (type, range) before any query.
+    `own`: the fingerprint of the files the server started with."""
     row_model = _model(q.spec.output.item, list(q.spec.output.fields))
     by_name = {f.name: f for f in q.spec.output.fields}
     group_models = {g.name: _model(g.item, [*(by_name[b] for b in g.by),
@@ -254,7 +259,7 @@ def _tool(q: Question, zone: str) -> Callable[..., Any]:
         return _audited(
             q.name,
             args,
-            lambda: _answer(q, args, zone, answer_model, row_model, group_models),
+            lambda: _answer(q, args, zone, own, answer_model, row_model, group_models),
             lambda a: len(getattr(a, q.spec.output.rows)),
         )
 
@@ -329,16 +334,16 @@ class Described(BaseModel):
     sources: list[DescribedSource]
 
 
-def _describe_tool(questions: list[Question], zone: str) -> Callable[[], Described]:
+def _describe_tool(questions: list[Question], zone: str, own: str) -> Callable[[], Described]:
     def describe() -> Described:
         return _audited(
-            DESCRIBE, {}, lambda: _describe(questions, zone), lambda d: len(d.questions)
+            DESCRIBE, {}, lambda: _describe(questions, zone, own), lambda d: len(d.questions)
         )
 
     return describe
 
 
-def _describe(questions: list[Question], zone: str) -> Described:
+def _describe(questions: list[Question], zone: str, own: str) -> Described:
     sources = {(s.source, s.object): s for q in questions for s in q.spec.sources}
     conn = connect(zone)
     try:
@@ -353,7 +358,7 @@ def _describe(questions: list[Question], zone: str) -> Described:
             DescribedSource(
                 source=_called([s]),
                 data_as_of=None if as_of is None else as_of.astimezone(UTC),
-                warning=NO_SYNC if as_of is None else _warnings([s], fresh),
+                warning=NO_SYNC if as_of is None else _warnings([s], fresh, own),
             )
         )
     return Described(
@@ -377,6 +382,7 @@ def _answer(
     q: Question,
     args: dict[str, int],
     zone: str,
+    own: str,
     answer_model: type[BaseModel],
     row_model: type[BaseModel],
     group_models: dict[str, type[BaseModel]],
@@ -423,7 +429,7 @@ def _answer(
                 )
     rows = [row_model(**{n: r[n] for n in names}) for r in records]
     answer: dict[str, Any] = {
-        "warning": _warnings(q.spec.sources, fresh),
+        "warning": _warnings(q.spec.sources, fresh, own),
         "data_as_of": as_of,
         **args,
         q.spec.output.rows: rows,
@@ -477,24 +483,33 @@ UNFINISHED = (
     "data time may be missing or only partly in the copy, and edits to the deployment's files may "
     "not be in effect."
 )
+DIFFERENT = (
+    "This server started with other definitions than the views in the database were built from: "
+    "the deployment's files or seamjoin changed and no good sync followed, or one did and the "
+    "server was not restarted, or another folder was synced into this database. This answer may "
+    "not fit its description. Run the sync, then restart the server."
+)
 
 
 def _warnings(
-    sources: Sequence[Source], fresh: dict[tuple[str, str], tuple[Any, ...]]
+    sources: Sequence[Source], fresh: dict[tuple[str, str], tuple[Any, ...]], own: str
 ) -> str | None:
     views = fresh[VIEWS_KEY][3] if VIEWS_KEY in fresh else None
     unfinished = STARTED in (views, *(fresh[(s.source, s.object)][3] for s in sources))
     found = [UNFINISHED] if unfinished else []
     for s in sources:
-        _, lost, refused, error = fresh[(s.source, s.object)]
+        _, lost, refused, error, built_from = fresh[(s.source, s.object)]
         text = _warning(s, lost, refused, None if error == STARTED else error)
         if text:
             found.append(f"{_called([s])}: {text}" if len(sources) > 1 else text)
     if views and views != STARTED:
         found.append(
-            f"The last sync could not rebuild the views or check the questions ({views}). This "
-            "answer may follow older definitions than its description."
+            f"The last sync did not finish ({views}): its settings stopped it, or it could not "
+            "rebuild the views or check the questions. The views are still those of an earlier sync, "
+            "and changes after the data time may be missing."
         )
+    if built_from != own:  # the same in every row
+        found.append(DIFFERENT)
     return " ".join(found) or None
 
 

@@ -111,7 +111,37 @@ KEYS = [
     ("0049 30 1234567", "phone:+49301234567"),
     ("+1 (202) 555-0100", "phone:+12025550100"),
     ("+44 20 7946 0958", "phone:+442079460958"),
+    # a slash between digits, the country's code in brackets, the trunk 0 of another country
+    ("050/1234567", "phone:+380501234567"),
+    ("(050) / 123-45-67", "phone:+380501234567"),
+    ("+380/50/1234567", "phone:+380501234567"),
+    ("(+380) 50 1234567", "phone:+380501234567"),
+    ("( +380) 50 1234567", None),
+    ("+44 (0)20 7946 0958", "phone:+442079460958"),
+    ("0044 (0) 20 7946 0958", "phone:+442079460958"),
+    ("(+44) (0)20 7946 0958", "phone:+442079460958"),
+    ("+353 (0)1 234 5678", "phone:+35312345678"),
+    ("+36 (0)30 123 4567", "phone:+36301234567"),
+    ("+39 (0)6 1234 5678", "phone:+390612345678"),  # Italy's own 0
+    ("+44 020 7946 0958", "phone:+4402079460958"),  # nothing shows the 0 is a trunk prefix
+    ("0(0)44 20 7946 0958", "phone:+442079460958"),
+    # digits in brackets at the end: a part of the number only when it is too short without them
+    ("050 123 45 (67)", "phone:+380501234567"),
+    ("(050 1234567)", "phone:+380501234567"),
+    ("050 (1234567)", "phone:+380501234567"),
+    ("+44 (20 7946 0958)", "phone:+442079460958"),
+    ("050 123 45 67 (12)", None),
+    ("+44 20 7946 0958 (12)", None),
+    ("+44 20 7946 0958 (12).", None),
+    ("+44 (0)20 7946 0958 (12", None),
     # not a phone: no key from it
+    ("050 123456/7", None),  # two numbers in one
+    ("01/02/2026", None),
+    ("/0501234567", None),
+    ("050//1234567", None),
+    ("0501234567/", None),
+    ("+/380501234567", None),
+    ("(0+380) 50 1234567", None),
     ("050123456", None),  # nine digits, no prefix
     ("05012345678", None),  # eleven digits with a single 0
     ("+38050123456", None),  # 380 and eight digits
@@ -287,6 +317,40 @@ def test_a_number_of_another_country_and_a_repeated_digit_are_the_same_everywher
             "SELECT phone_key FROM core.match_keys ORDER BY visit_id::int",
         )
         assert [key for (key,) in cur.fetchall()] == list(texts.values())
+
+
+@pytest.mark.parametrize(
+    ("country", "text", "key"),
+    [
+        ("Germany", "030/1234567", "+49301234567"),
+        ("Germany", "+49 (0)30 / 1234567", "+49301234567"),
+        ("Germany", "(+49) 30 1234567", "+49301234567"),
+        ("Germany", "030 1234567/8", None),
+        ("Germany", "030 1234567 (12)", None),
+        ("Germany", "+49 (0)30 1234567 (12)", None),
+        ("Germany", "030 1234567 12", "+4930123456712"),  # the limit the header names
+        ("United Kingdom", "01204 12345 (6)", None),
+        ("United Kingdom", "01204 (123456)", "+441204123456"),
+        ("United Kingdom", "+353 (0)1 234 5678", "+35312345678"),
+        ("Italy", "+39 (0)6 1234 5678", "+390612345678"),
+        ("Italy", "+49 (0)30 1234567", "+49301234567"),
+        ("Poland", "+49 (0)30 1234567", "+49301234567"),
+        ("Russia", "+7 (812) 123-45-(67)", "+78121234567"),
+        ("Hungary", "+36 (06) 30 123 4567", "+36301234567"),
+        ("Hungary", "+36 (0)30 123 4567", None),  # its trunk prefix is 06
+        ("United States", "47 22 12 34 56", "+14722123456"),  # the limit the header names
+        ("Russia", "84 912 345 678", "+74912345678"),
+    ],
+)
+def test_brackets_slashes_and_the_limits_the_header_names(
+    scratch: Any, country: str, text: str, key: str | None
+) -> None:
+    with scratch.cursor() as cur:
+        cur.execute("DROP VIEW core.phone_rules CASCADE")
+        cur.execute(layers.match_sql(COUNTRIES[country]))
+        load(scratch, [], [(1, text, None)])
+        cur.execute("SELECT phone_key FROM core.match_keys")
+        assert cur.fetchall() == [(key and f"phone:{key}",)]
 
 
 PHONES = '[phones]\ncountry_code = "380"\ntrunk_prefix = "0"\nnational_digits = [9]\n'

@@ -4,23 +4,23 @@ Built in this order: each configured connector's `core.sql`, then the deployment
 `translate/*.sql` by file name, then `match.sql` (which links people between the sources and
 reads `core.people` and `core.visits`: it is built only for a deployment that configures both
 HubSpot and Postgres), then each configured connector's `business.sql` if it has one, then
-business.freshness (seamjoin.meta.LATEST), then the views of `questions/*.sql` by
-file name (the part before the marker, see seamjoin.questions).
-Translate files may create views in `core` only, question files in `business` only: any other
-relation or function they create is an error naming it, and so is changing or dropping one built
-before the file, a connector's core view included. Not checked: rights (GRANT) a file gives; the
-files' author is trusted with the database. After the build, on every sync, `check_questions` runs
-each question's SELECT once (see seamjoin.questions). The sync rebuilds the layers only
-when any of that SQL changed (a new seamjoin version, an edited file in the deployment, another
-[phones] in seamjoin.toml, which is a view in that SQL): the hash of every name and text is kept in
-meta.layers. Views read `raw` live, so a sync that
-changes no SQL needs no lock on them, and a reader that holds a transaction open does not stop
-it. A rebuild drops and recreates the views in one transaction (a failed rebuild leaves the old
-views) and waits for readers at most LOCK_TIMEOUT, then fails the sync with Postgres's lock
-error. Not under that timeout: the change dlt makes to a `raw` table when a field is added to
-seamjoin.toml (ALTER TABLE, during the load), which waits for readers as long as Postgres lets
-it. Grants to the MCP role come from the default privileges set up in `seamjoin.roles`, so
-recreated views keep them.
+business.freshness (seamjoin.meta.LATEST and the fingerprint of the definitions), then the views of
+`questions/*.sql` by file name (the part before the marker, see seamjoin.questions). Translate files
+may create views in `core` only, question files in `business` only: any other relation or function
+they create is an error naming it, and so is changing or dropping one built before the file, a
+connector's core view included. Not checked: rights (GRANT) a file gives; the files' author is
+trusted with the database. After the build, on every sync, `check_questions` runs each question's
+SELECT once (see seamjoin.questions). The sync rebuilds the layers only
+when any of that SQL changed (a new seamjoin version, any edit in the deployment: the fingerprint is
+a part of the SQL): the hash of every name and text is kept in meta.layers. Views read `raw` live,
+so a sync that changes no SQL needs no lock on them, and a reader that holds a transaction open does
+not stop it. The rebuild, the check of the questions and the row that says both went well are one
+transaction, which the sync commits: whichever fails, the old views stay. So a file that commits or
+rolls back is refused (`RUN`). A rebuild waits for readers at most LOCK_TIMEOUT, then fails the
+sync with Postgres's lock error. Not under that timeout: the change dlt makes to a `raw` table when
+a field is added to seamjoin.toml (ALTER TABLE, during the load), which waits for readers as long as
+Postgres lets it. Grants to the MCP role come from the default privileges set up in
+`seamjoin.roles`, so recreated views keep them.
 """
 
 import hashlib
@@ -41,6 +41,8 @@ SCHEMAS = ("core", "business")
 LOCK_TIMEOUT = "30s"  # an estimate: stale-deals reads take milliseconds
 # Files whose views are checked after they run: the only schema each may create views in.
 VIEW_SCHEMA = {"translate/": "core", "questions/": "business"}
+# A file runs inside a block, where Postgres refuses BEGIN, COMMIT and ROLLBACK.
+RUN = "DO $seamjoin$ BEGIN EXECUTE %s; END $seamjoin$"
 
 
 def sql_texts(config: Config) -> dict[str, str]:
@@ -53,7 +55,11 @@ def sql_texts(config: Config) -> dict[str, str]:
     for c in configured(config.settings):  # views over one source, for a deployment that has it
         if (own := files(c).joinpath("business.sql")).is_file():
             texts[f"{c.NAME}/business"] = own.read_text()
-    texts["business"] = f"CREATE VIEW business.freshness AS {LATEST};"
+    built_from = questions.fingerprint(config.deployment, config.settings)
+    texts["business"] = (
+        f"CREATE VIEW business.freshness AS SELECT l.*, '{built_from}'::text AS definitions"
+        f" FROM ({LATEST}) l;"
+    )
     for q in questions.load(config.deployment, config.settings):
         if q.views:
             texts[f"questions/{q.name}.sql"] = q.views
@@ -72,14 +78,12 @@ def match_sql(rules: Phones) -> str:
 
 
 def build(conn: Any, texts: dict[str, str]) -> bool:
-    """Rebuild when the SQL changed; True if it did."""
+    """Rebuild when the SQL changed; True if it did. The caller commits."""
     digest = hashlib.sha256("\0".join(f"{n}\0{t}" for n, t in texts.items()).encode()).hexdigest()
     with conn.cursor() as cur:
-        ensure_schema(cur, "meta")
         cur.execute("CREATE TABLE IF NOT EXISTS meta.layers (sql_sha256 text NOT NULL)")
         cur.execute("SELECT sql_sha256 FROM meta.layers")
         if cur.fetchone() == (digest,):
-            conn.commit()
             return False
         cur.execute("SET LOCAL lock_timeout = %s", (LOCK_TIMEOUT,))
         for schema in reversed(SCHEMAS):  # business depends on core
@@ -95,10 +99,15 @@ def build(conn: Any, texts: dict[str, str]) -> bool:
             only = next((s for prefix, s in VIEW_SCHEMA.items() if name.startswith(prefix)), None)
             before = _relations(cur) if only else None
             try:
-                cur.execute(text)
+                cur.execute(RUN, (text,))
             except psycopg2.Error as e:
                 if name.startswith(("questions/", "translate/")):
-                    raise ConfigError(f"{name}: {reason(e)}") from None
+                    why = reason(e)
+                    if "transaction command" in why:
+                        why = (
+                            "BEGIN, COMMIT and ROLLBACK may not be in it: one transaction runs all"
+                        )
+                    raise ConfigError(f"{name}: {why}") from None
                 if name != "match" or not isinstance(e, psycopg2.ProgrammingError):
                     raise
                 raise ConfigError(
@@ -123,7 +132,6 @@ def build(conn: Any, texts: dict[str, str]) -> bool:
                     raise ConfigError(f"{name} may create views in {only} only; it created {wrong}")
         cur.execute("DELETE FROM meta.layers")
         cur.execute("INSERT INTO meta.layers VALUES (%s)", (digest,))
-    conn.commit()
     return True
 
 
@@ -162,7 +170,7 @@ ORDER BY 1
 
 def check_questions(conn: Any, config: Config) -> None:
     """Every question's SELECT, on every sync after the layers are built: run with the default
-    parameters and the time now, as `LIMIT 0` in a transaction that is rolled back (LIMIT 0 plans
+    parameters and the time now, as `LIMIT 0`, then undone up to a savepoint (LIMIT 0 plans
     the query and runs none of it: a failure at run time is not found). A
     database error, a column that is not a declared field (extra, missing, repeated), or a table or
     view outside `business` is a ConfigError naming the file and, for an error, its reason. The
@@ -174,6 +182,7 @@ def check_questions(conn: Any, config: Config) -> None:
         args = {AS_OF: datetime.now(UTC)} | {n: p.default for n, p in q.spec.parameters.items()}
         try:
             with conn.cursor() as cur:
+                cur.execute("SAVEPOINT question")
                 try:  # the server's session zone: one Postgres lacks makes every tool fail
                     cur.execute("SELECT set_config('timezone', %s, true)", (zone,))
                 except psycopg2.errors.InvalidParameterValue:
@@ -191,7 +200,8 @@ def check_questions(conn: Any, config: Config) -> None:
             why = reason(e) if isinstance(e, psycopg2.Error) else str(e).splitlines()[0]
             raise ConfigError(f"questions/{q.name}.sql: {why}") from None
         finally:
-            conn.rollback()
+            with conn.cursor() as cur:
+                cur.execute("ROLLBACK TO SAVEPOINT question")
         if outside:
             raise ConfigError(
                 f"questions/{q.name}.sql: its SELECT reads {', '.join(outside)}; a question may"

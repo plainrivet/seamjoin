@@ -720,7 +720,7 @@ def test_the_command_reads_the_folder_and_its_env_file(
     lines = status.stdout.splitlines()
     assert [line.split(":")[0] for line in lines[:2]] == ["hubspot contacts", "hubspot deals"]
     assert all(line.endswith(": ok") for line in lines[:2])
-    assert len(lines) == 3 and lines[2].startswith("views and questions: latest sync ")
+    assert len(lines) == 3 and lines[2].startswith("settings, views and questions: ")
     assert lines[2].endswith(": ok")
 
 
@@ -768,7 +768,8 @@ def test_a_field_the_core_reads_cannot_be_left_out(
     assert "\n" not in str(e.value)
 
 
-def test_a_configuration_error_writes_nothing_to_meta(conn: Any, config: Config) -> None:
+def test_a_configuration_error_stops_the_sync_before_it_begins(conn: Any, config: Config) -> None:
+    # nothing is marked as started; the command itself then leaves its mark (test_sync_state)
     from dataclasses import replace
 
     from seamjoin.config import ConfigError

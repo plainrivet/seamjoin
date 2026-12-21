@@ -120,8 +120,8 @@ def test_a_description_reaches_the_tool_word_for_word(tmp_path: Path) -> None:
 
 
 def test_a_question_answers_with_only_its_declared_fields(config: Config, tmp_path: Path) -> None:
-    run(config)
     folder = deployment(tmp_path, other_things=(SQL, TOML))
+    run(replace(config, deployment=folder))
     a = call(folder, "other_things").structured_content
     assert list(a) == ["warning", "data_as_of", "things"]
     assert a["warning"] is None
@@ -396,7 +396,9 @@ def test_a_changed_question_folder_rebuilds_the_views_at_the_next_sync(
     def rebuilt() -> bool:
         c = psycopg2.connect(SYNC_URL)
         try:
-            return layers.build(c, layers.sql_texts(mine))
+            built = layers.build(c, layers.sql_texts(mine))
+            c.commit()
+            return built
         finally:
             c.close()
 
@@ -567,21 +569,25 @@ def test_a_wrong_file_after_the_load_says_the_data_was_loaded_and_the_exit_stays
 
 
 @pytest.mark.parametrize("fails", [False, True])
-def test_the_question_check_leaves_the_connection_idle(
+def test_the_question_check_undoes_its_own_work_and_only_that(
     config: Config, tmp_path: Path, fails: bool
 ) -> None:
-    # The check's transaction is rolled back, a failure included: nothing is left open or held.
+    # A failure included; what the transaction did before the check (the rebuild) is still there.
     run(config)
     sql = f"-- answer\nSELECT deal_id, deal_name{', 1 AS more' if fails else ''} FROM business.open_deals\n"
     mine = replace(config, deployment=deployment(tmp_path, other_things=(sql, TOML)))
     c = psycopg2.connect(SYNC_URL)
     try:
+        with c.cursor() as cur:
+            cur.execute("CREATE VIEW core.before AS SELECT 1 AS one")
         if fails:
             with pytest.raises(ConfigError):
                 layers.check_questions(c, mine)
         else:
             layers.check_questions(c, mine)
-        assert c.info.transaction_status == psycopg2.extensions.TRANSACTION_STATUS_IDLE
+        with c.cursor() as cur:
+            cur.execute("SELECT to_regclass('core.before'), to_regclass(%s)", (layers.PROBE,))
+            assert cur.fetchone() == ("core.before", None)
     finally:
         c.close()
 

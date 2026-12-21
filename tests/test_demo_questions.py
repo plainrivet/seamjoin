@@ -1572,6 +1572,7 @@ def volume(test_database: None) -> Iterator[Any]:
         if q.views:
             cur.execute(q.views)
     cur.execute("SET timezone = 'Europe/Kyiv'")
+    cur.execute("SET jit = off")  # as the server's session
     cur.execute("ANALYZE")
     yield cur, {q.name: q for q in found}
     conn.close()

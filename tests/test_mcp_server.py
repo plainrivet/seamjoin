@@ -174,6 +174,8 @@ def test_connection_limits_hold_even_if_the_role_default_is_lifted(admin: Any) -
             assert cur.fetchone() == (srv.STATEMENT_TIMEOUT,)
             cur.execute("SHOW default_transaction_read_only")
             assert cur.fetchone() == ("on",)
+            cur.execute("SHOW jit")
+            assert cur.fetchone() == ("off",)
             cur.execute("SHOW timezone")
             assert cur.fetchone() == ("UTC",)
     finally:
@@ -374,8 +376,9 @@ def test_a_failed_rebuild_of_the_views_warns_and_keeps_the_data_time(
         run(config, SYNC_AT + timedelta(hours=1))
     a = call().structured_content
     assert a["warning"] == (
-        "The last sync could not rebuild the views or check the questions (RuntimeError). This "
-        "answer may follow older definitions than its description."
+        "The last sync did not finish (RuntimeError): its settings stopped it, or it could not "
+        "rebuild the views or check the questions. The views are still those of an earlier sync, "
+        "and changes after the data time may be missing."
     )
     assert datetime.fromisoformat(a["data_as_of"]) == NOW + timedelta(hours=1)
 

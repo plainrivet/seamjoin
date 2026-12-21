@@ -6,7 +6,7 @@ seamjoin syncs HubSpot and your own Postgres database into a Postgres you own, a
 across both through a narrow, read-only MCP server.
 
 See it answer: with only Docker and uv installed, run `uv run python -m seamjoin.demo` in a clone of this repository
-(invented data, no key, no AI model). It may start a Postgres container, which keeps running; it says how to remove it.
+(invented data, no key, no AI model). It may start a Postgres container, which keeps running; every run says how to remove it.
 
 The HubSpot used in tests and the demo is an emulator (`src/seamjoin/demo/hubspot.py`), not live HubSpot.
 `uv run pytest -m live tests/contract` compares its response shapes with a live test account when a token is present.
@@ -41,8 +41,11 @@ order, with a mark for the client's text). The server adds the data time, the wa
 audit line to every question; the answer holds only the declared fields, and a SELECT must `LIMIT` itself (there is no row
 cap). Every file is checked as the server starts, but not its SQL: the sync checks that, after its
 data load. A wrong file stops the server with one line naming it, and makes the sync fail (exit 2)
-with the data already loaded; until a sync succeeds, `status` and a warning in every answer say so.
-An edited view part applies at the next sync. `examples/demo/questions/stale_deals.*` is the worked
+with the data already loaded and the old views in place; until a sync succeeds, `status` and a warning in
+every answer say so. **An edit in the folder needs a sync, then a restart of the server** (in Claude
+Desktop: quit and open it): the sync builds the views, the server reads the files as it starts. Until
+both are done every answer warns. One deployment per database: a sync of another folder replaces the
+views, and every answer of the first one then warns. `examples/demo/questions/stale_deals.*` is the worked
 example; the format is described at the top of `src/seamjoin/questions.py`.
 
 The top-level `timezone` of `seamjoin.toml` (an IANA name, required, written before the first `[table]`; the demo uses `Europe/Kyiv`) is the business time zone: the server's

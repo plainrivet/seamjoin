@@ -21,9 +21,11 @@ Loading needs no database: it checks the toml (a model below; the first error is
 file and place), the pair, the name, the one marker and that the SELECT's parameters are the
 declared ones. The SQL itself is Postgres's to read: the sync runs every SELECT with the default
 parameters with `LIMIT 0` in a rolled-back transaction on every run (seamjoin.layers.check_questions).
-A view part edited in a file is applied at the next sync only: until then the tool answers from
-the old views, or, if the SELECT needs one that is not built yet, says to run the sync. A file
-may not replace or drop a view that was built before it (the sync refuses, naming file and view).
+An edited file needs a sync, which applies its view part, and then a restart of the server, which
+reads the files once as it starts. While the server and the views come from different files
+(`fingerprint`), every answer says so; if the SELECT needs a view that is not built, the tool says
+to run the sync. A file may not replace or drop a view that was built before it (the sync refuses,
+naming file and view).
 Limits: a parameter is a bound integer, so where a column name or an ORDER BY position stands it
 is a constant that nothing here detects. The sync refuses a SELECT that names a table or view
 outside `business`; a file edited after the sync is caught only by the check at each call.
@@ -34,6 +36,8 @@ everything of seamjoin's. The checks here catch mistakes, not intent; the read-o
 only what the server runs for the model.
 """
 
+import hashlib
+import json
 import keyword
 import re
 import tomllib
@@ -181,6 +185,22 @@ def load(deployment: Path, settings: dict[str, Any]) -> list[Question]:
                         f"calls it {called[key]!r}"
                     )
     return found
+
+
+def fingerprint(deployment: Path, settings: dict[str, Any]) -> str:
+    """One hash of all that decides the views and the answers: seamjoin's own SQL, seamjoin.toml
+    as read, translate/*.sql and the question files. The sync leaves it in business.freshness with
+    the views it builds; the server compares it with that of the files it started with."""
+    found = hashlib.sha256(json.dumps(settings, sort_keys=True, default=str).encode())
+    for folder, names in (
+        (Path(__file__).parent, "**/*.sql"),
+        (deployment / "translate", "*.sql"),
+        (deployment / DIR, "*.sql"),
+        (deployment / DIR, "*.toml"),
+    ):
+        for path in sorted(folder.glob(names)):
+            found.update(f"\0{path.name}\0".encode() + path.read_bytes())
+    return found.hexdigest()
 
 
 def _question(folder: Path, name: str, objects: set[tuple[str, str]]) -> Question:

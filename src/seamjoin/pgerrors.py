@@ -6,7 +6,8 @@ import psycopg2  # type: ignore[import-untyped]
 # unsupported, resources, object state, operator action; then: no right, already exists, in use.
 QUOTES_NO_VALUE = ("08", "0A", "53", "55", "57", "42501", "42P07", "2BP01")
 # Wrong statement, unknown schema: the text quotes the statement, not a value, when Postgres points
-# at a place in it. Without one the error came from the data (a value cast to a table's name).
+# at a place in it, or in a file the sync has it run. Without one the error came from the data (a
+# value cast to a table's name).
 ABOUT_THE_STATEMENT = ("42", "3F")
 
 
@@ -19,7 +20,7 @@ def reason(e: psycopg2.Error) -> str:
         lost = isinstance(e, psycopg2.OperationalError)
         return type(e).__name__ + (": no connection to the server, or it was lost" if lost else "")
     if code.startswith(QUOTES_NO_VALUE) or (
-        code.startswith(ABOUT_THE_STATEMENT) and d.statement_position
+        code.startswith(ABOUT_THE_STATEMENT) and (d.statement_position or d.internal_position)
     ):
         return str(e).strip().splitlines()[0]
     names = (("code", code), ("table", d.table_name), ("column", d.column_name),

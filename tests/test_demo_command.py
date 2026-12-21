@@ -2,7 +2,7 @@
 
 It runs with names of this test's own (`prefix`), never the command's. The printed counts are
 compared with the generator's planted truth, not with the SQL. Docker itself is never called here:
-the tests of the start replace the call. Needs Postgres from `docker compose up -d`.
+every test replaces the call. Needs Postgres from `docker compose up -d`.
 """
 
 import asyncio
@@ -34,14 +34,16 @@ from seamjoin.demo import bookings_db
 from seamjoin.demo.bookings import generate
 
 pytestmark = pytest.mark.db
+TELL_REMOVAL = demo._tell_removal
 
 
 @pytest.fixture(autouse=True)
 def environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`main` sets these variables for its process: put back after each test."""
+    """`main` sets these variables for its process: put back after each test. No Docker."""
     monkeypatch.setenv("RUNTIME__INTERCEPT_SIGNALS", "true")
     for name in ("NO_PROXY", "no_proxy"):
         monkeypatch.setenv(name, "corp.example")
+    monkeypatch.setattr(demo, "_tell_removal", lambda _: None)
 
 
 @pytest.fixture
@@ -153,10 +155,9 @@ def test_a_proxy_of_the_machine_is_not_asked_for_the_emulator(
 ) -> None:
     for name in ("HTTP_PROXY", "http_proxy"):
         monkeypatch.setenv(name, "http://127.0.0.1:1")  # nobody listens there
-    monkeypatch.setattr(demo, "local_postgres", lambda *_: (MAINTENANCE_URL, "a-project"))
+    monkeypatch.setattr(demo, "local_postgres", lambda *_: MAINTENANCE_URL)
     monkeypatch.setattr(demo, "run", functools.partial(demo.run, prefix=prefix))
     assert demo.main() == 0
-    assert capsys.readouterr().out.endswith("  docker compose -p a-project down -v\n")
     assert os.environ["NO_PROXY"] == os.environ["no_proxy"] == "corp.example,127.0.0.1,localhost"
 
 
@@ -305,6 +306,42 @@ def test_the_advice_for_a_port_that_will_not_do_is_true_on_every_later_run(
     assert not docker
 
 
+@pytest.mark.parametrize("ends", [None, KeyboardInterrupt, demo.DemoError("no")])
+@pytest.mark.parametrize("container", ["1a2b", ""])
+def test_every_run_says_how_to_remove_a_container_that_exists(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], ends: Any, container: str
+) -> None:
+    def run(_: str) -> None:
+        if ends:
+            raise ends
+
+    asked = []
+
+    def docker(args: list[str], **_: Any) -> Any:
+        asked.append(args)
+        return subprocess.CompletedProcess(args, 0, f"{container}\n", "")
+
+    monkeypatch.setattr(demo, "_tell_removal", TELL_REMOVAL)
+    monkeypatch.setattr(demo.subprocess, "run", docker)
+    monkeypatch.setattr(demo, "local_postgres", lambda *_: "")  # it answers: a later run too
+    monkeypatch.setattr(demo, "run", run)
+    monkeypatch.setenv("SEAMJOIN_PG_PORT", "56440")
+    demo.main()
+    out = capsys.readouterr().out
+    assert out.endswith("  docker compose -p seamjoin-demo-56440 down -v\n") == bool(container)
+    ((*command, project, clone),) = asked
+    assert command == ["docker", "ps", "--all", "--quiet"]  # a stopped one too
+    assert project.endswith("compose.project=seamjoin-demo-56440")
+    assert clone.endswith(f"compose.project.config_files={demo.ROOT / 'docker-compose.yml'}")
+
+    def absent(*_: Any, **__: Any) -> Any:
+        raise FileNotFoundError("docker")
+
+    monkeypatch.setattr(demo.subprocess, "run", absent)
+    demo.main()
+    assert "docker compose" not in capsys.readouterr().out
+
+
 def test_a_container_that_does_not_answer_is_not_waited_for_for_ever(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -324,7 +361,7 @@ def test_a_refusal_of_postgres_says_what_to_do(
     def run(_: str) -> None:
         raise psycopg2.OperationalError("a text that may quote a password")
 
-    monkeypatch.setattr(demo, "local_postgres", lambda *_: ("", None))
+    monkeypatch.setattr(demo, "local_postgres", lambda *_: "")
     monkeypatch.setattr(demo, "run", run)
     line = failed(capsys)
     assert "quote" not in line and "Run it again; if this repeats: Give the demo a" in line
@@ -355,15 +392,15 @@ def test_a_server_that_answers_is_used_without_docker(
     if (info.host, info.user) != ("127.0.0.1", "seamjoin"):
         pytest.skip("the test server is not the local container")
     monkeypatch.setenv("PGSSLMODE", "require")  # the container has no TLS
-    _, project = demo.local_postgres(info.port, info.password)
-    assert project is None and not docker
+    demo.local_postgres(info.port, info.password)
+    assert not docker
 
 
 def test_ctrl_c_ends_in_one_line_and_leaves_no_connection(prefix: str, server: Any) -> None:
     script = (  # SIGINT: a shell's background job, as a test run may be, hands it down ignored
         "import signal; signal.signal(signal.SIGINT, signal.default_int_handler);"
         "import functools, sys; from seamjoin.demo import __main__ as d;"
-        "d.local_postgres = lambda *_: (sys.argv[1], None);"
+        "d.local_postgres = lambda *_: sys.argv[1]; d._tell_removal = lambda _: None;"
         "d.run = functools.partial(d.run, prefix=sys.argv[2]); sys.exit(d.main())"
     )
     run = subprocess.Popen(
@@ -394,7 +431,7 @@ def test_ctrl_c_that_dlt_turned_into_a_failed_load_is_still_a_stop(
         except KeyboardInterrupt:
             raise demo.sync.SyncFailed("load into raw failed") from None  # as seamjoin.sync does
 
-    monkeypatch.setattr(demo, "local_postgres", lambda *_: ("", None))
+    monkeypatch.setattr(demo, "local_postgres", lambda *_: "")
     monkeypatch.setattr(demo, "run", run)
     assert demo.main() == 130
     assert capsys.readouterr().err == "seamjoin demo: stopped; run it again at any time\n"

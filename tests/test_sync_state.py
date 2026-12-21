@@ -5,7 +5,9 @@ Every sync here comes after a good one and after changes in HubSpot that change 
 answer without its warning would be a changed answer nobody is told about.
 """
 
+import asyncio
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -19,7 +21,8 @@ from typing import Any
 
 import psycopg2  # type: ignore[import-untyped]
 import pytest
-from deployment import hubspot_only
+from deployment import DEMO, hubspot_only
+from mcp import Client
 from test_layers import (
     COMPANY,
     MCP_URL,
@@ -27,6 +30,7 @@ from test_layers import (
     SYNC_AT,
     SYNC_URL,
     TOKEN,
+    VIEWDEFS,
     admin,
     blind,
     config,
@@ -40,12 +44,15 @@ from test_question_engine import SQL, TOML, deployment
 from test_question_engine import call as ask
 from testdb import HELD
 
-from seamjoin import cli, layers, sync
-from seamjoin.config import Config, ConfigError
+from seamjoin import cli, layers, questions, sync
+from seamjoin.config import Config, ConfigError, read_settings
 from seamjoin.connectors import hubspot
 from seamjoin.connectors.hubspot import HubSpot
 from seamjoin.demo.company import OPEN_STAGES
 from seamjoin.demo.hubspot import HubSpotState
+from seamjoin.mcp.server import build_server
+from seamjoin.mcp.server import connect as server_connection
+from seamjoin.meta import LATEST, Run, record
 
 pytestmark = pytest.mark.db
 FIXTURES = (admin, config, state)  # used below by name only: pytest finds them here
@@ -55,6 +62,17 @@ UNFINISHED = (
     "A sync has started and not finished: it is still running or was stopped. Changes after the "
     "data time may be missing or only partly in the copy, and edits to the deployment's files may "
     "not be in effect."
+)
+STOPPED = (
+    "The last sync did not finish ({}): its settings stopped it, or it could not rebuild the views "
+    "or check the questions. The views are still those of an earlier sync, and changes after the "
+    "data time may be missing."
+)
+DIFFERENT = (
+    "This server started with other definitions than the views in the database were built from: the "
+    "deployment's files or seamjoin changed and no good sync followed, or one did and the server "
+    "was not restarted, or another folder was synced into this database. This answer may not fit "
+    "its description. Run the sync, then restart the server."
 )
 FAILED = (
     "The last sync failed ({}). Changes after the data time may be missing or only partly in the "
@@ -99,11 +117,16 @@ def answer() -> tuple[str | None, datetime, set[str]]:
     return a["warning"], datetime.fromisoformat(a["data_as_of"]), ids
 
 
+def status() -> int:
+    folder = hubspot_only()  # every folder here names the same sources
+    return cli.status(Config(SYNC_URL, folder, read_settings(folder), {}))
+
+
 def assert_good(
     as_of: datetime, capsys: pytest.CaptureFixture[str], without: frozenset[str] = frozenset()
 ) -> None:
     assert answer() == (None, as_of, stale(as_of) - without)
-    assert cli.status(SYNC_URL) == 0, capsys.readouterr().out
+    assert status() == 0, capsys.readouterr().out
 
 
 # After which call of what a sync is stopped; has raw changed by then; is the source's part over.
@@ -153,7 +176,7 @@ def test_a_sync_stopped_after_any_step_never_changes_an_answer_without_a_warning
     assert warning == UNFINISHED
     assert as_of == (NOW + HOUR if source_done else NOW)
     assert (ids != stale(as_of)) == loaded
-    assert cli.status(SYNC_URL) == 1
+    assert status() == 1
     out = capsys.readouterr().out
     assert out.count("started, not finished (still running, or stopped)") == (
         1 if source_done else 3
@@ -171,14 +194,7 @@ def test_a_first_sync_that_is_stopped_leaves_no_answer(
     monkeypatch.setattr(layers, "check_questions", stop)
     with pytest.raises(Stop):
         run(config)
-    assert answer()[0] == UNFINISHED  # everything is read: only the last step is missing
-    monkeypatch.setattr(hubspot, "reconcile", stop)
-    with psycopg2.connect(SYNC_URL) as c, c.cursor() as cur:
-        cur.execute("DELETE FROM meta.sync_runs")
-    c.close()
-    with pytest.raises(Stop):
-        run(config, SYNC_AT + HOUR)
-    out = call()
+    out = call()  # everything is read: only the last step, which makes the views, is missing
     assert out.is_error and "No sync has finished yet" in out.content[0].text
 
 
@@ -216,7 +232,7 @@ def test_a_killed_sync_warns_until_the_next_good_one(
     warning, as_of, ids = answer()
     assert (warning, as_of) == (UNFINISHED, NOW)
     assert touched in stale() - ids  # its new version is in the copy
-    assert cli.status(SYNC_URL) == 1
+    assert status() == 1
     for _ in range(100):  # Postgres frees the dead process's lock when it sees its socket closed
         if not rows(SYNC_URL, "SELECT 1 FROM pg_locks WHERE relation = %s::regclass", sync.LOCK):
             break
@@ -282,7 +298,7 @@ def test_a_failure_while_reading_links_dates_the_answer_before_them(
     run(config, SYNC_AT + 2 * HOUR)
     assert answer()[:2] == (None, NOW + 2 * HOUR)
     assert rows(SYNC_URL, links, touched, linked)
-    assert cli.status(SYNC_URL) == 0
+    assert status() == 0
 
 
 def test_what_the_last_check_found_is_still_told_after_a_later_failure(
@@ -322,27 +338,29 @@ def test_views_that_could_not_be_built_or_checked_are_told_until_they_are(
     )
     mine = replace(config, deployment=folder)
     run(mine)
+    before, target = ask(folder, "mine").structured_content["things"], build_server(folder)
+    assert before
     for n, broken in enumerate((
-        view.format("business.no_such") + select.format(""),  # the build fails: the old view stays
-        view.format("business.open_deals") + select.format(", 1 AS more"),  # the check fails
+        view.format("business.no_such") + select.format(""),  # the build fails
+        # the check fails, after a build that would have emptied the view
+        view.format("business.open_deals WHERE false") + select.format(", 1 AS more"),
     ), 1):  # fmt: skip
         (folder / "questions" / "mine.sql").write_text(broken)
         with pytest.raises(ConfigError, match="^the data was loaded, but"):
             run(mine, SYNC_AT + n * HOUR)
-        warning, as_of, _ = answer()  # of another question of the folder: it follows no edit too
-        assert warning == (
-            "The last sync could not rebuild the views or check the questions (ConfigError). This "
-            "answer may follow older definitions than its description."
-        )
-        assert as_of == NOW + n * HOUR  # the data itself is of this sync
-        assert cli.status(SYNC_URL) == 1
-        assert "views and questions: latest sync " in (out := capsys.readouterr().out)
+        a = asked(target, "mine")  # the server started before the edit: it fits the old views
+        assert (a["warning"], a["things"]) == (STOPPED.format("ConfigError"), before)
+        # the data itself is of this sync
+        assert datetime.fromisoformat(a["data_as_of"]) == NOW + n * HOUR
+        assert status() == 1
+        assert "settings, views and questions: latest sync " in (out := capsys.readouterr().out)
         assert out.splitlines()[2].endswith(": failed (ConfigError)")
     (folder / "questions" / "mine.sql").write_text(
         view.format("business.open_deals") + select.format("")
     )
     run(mine, SYNC_AT + 3 * HOUR)
-    assert_good(NOW + 3 * HOUR, capsys)
+    assert asked(target, "mine")["warning"] is None
+    assert status() == 0
 
 
 def test_views_follow_the_folder_although_a_source_failed(
@@ -362,6 +380,268 @@ def test_views_follow_the_folder_although_a_source_failed(
     out = ask(folder, "mine")
     assert not out.is_error and out.structured_content["things"]
     assert out.structured_content["warning"] == FAILED.format("RuntimeError")
+
+
+def asked(target: Any, name: str) -> dict[str, Any]:
+    """The answer of a server that is already running."""
+
+    async def go() -> Any:
+        async with Client(target) as c:
+            return (await c.call_tool(name, {})).structured_content
+
+    return dict(asyncio.run(go()))
+
+
+def test_a_server_and_views_of_different_files_warn_until_both_follow(
+    config: Config, tmp_path: Path
+) -> None:
+    sql = "CREATE VIEW business.mine AS SELECT deal_id, deal_name FROM business.open_deals{};\n"
+    select = "-- answer\nSELECT deal_id, deal_name FROM business.mine\n"
+    folder = deployment(tmp_path, mine=(sql.format("") + select, TOML))
+    mine = replace(config, deployment=folder)
+    run(mine)
+    old = build_server(folder)
+    assert asked(old, "mine")["warning"] is None and asked(old, "mine")["things"]
+    (folder / "questions" / "mine.sql").write_text(sql.format(" WHERE false") + select)
+    # edited, the server restarted, not synced: the new files over the old views
+    new = build_server(folder)
+    assert asked(new, "mine")["warning"] == DIFFERENT and asked(new, "mine")["things"]
+    assert asked(old, "mine")["warning"] is None
+    run(mine, SYNC_AT + HOUR)
+    # synced, the first server not restarted
+    assert asked(old, "mine")["warning"] == DIFFERENT and not asked(old, "mine")["things"]
+    assert {s["warning"] for s in asked(old, "describe")["sources"]} == {DIFFERENT}
+    assert asked(new, "mine")["warning"] is None
+    # another folder synced into the same database
+    run(config, SYNC_AT + 2 * HOUR)
+    assert asked(new, "stale_deals")["warning"] == DIFFERENT
+    assert answer()[0] is None
+
+
+def test_any_file_that_decides_an_answer_changes_the_fingerprint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def now(folder: Path) -> str:
+        return questions.fingerprint(folder, read_settings(folder))
+
+    folder, package = tmp_path / "folder", tmp_path / "package"
+    shutil.copytree(DEMO, folder, ignore=shutil.ignore_patterns(".env"))
+    first = now(DEMO)
+    assert now(folder) == first  # where the folder is does not matter
+    shutil.copytree(Path(questions.__file__).parent, package)
+    monkeypatch.setattr(questions, "__file__", str(package / "questions.py"))
+    assert now(folder) == first
+    seen = {first}
+    for path, old, new in (
+        (folder / "seamjoin.toml", 'country_code = "380"', 'country_code = "48"'),
+        (folder / "seamjoin.toml", '["inspection", "estimate"]', '["estimate"]'),
+        (folder / "translate" / "visits.sql", "client_name", "NULL::text AS client_name"),
+        (folder / "questions" / "missed_visits.sql", "-- answer", "-- one more line\n-- answer"),
+        (folder / "questions" / "missed_visits.toml", "description", "# a line\ndescription"),
+        (package / "layers" / "match.sql", "CREATE VIEW", "-- new\nCREATE VIEW"),
+        (package / "connectors" / "hubspot" / "core.sql", "CREATE VIEW", "-- new\nCREATE VIEW"),
+    ):
+        text = path.read_text()
+        assert old in text
+        path.write_text(text.replace(old, new, 1))
+        assert now(folder) not in seen, path
+        seen.add(now(folder))
+
+
+@pytest.mark.parametrize("wrong", ["a missing token", "seamjoin.toml", ".env"])
+def test_a_sync_its_settings_refuse_is_told_until_a_good_one(
+    config: Config,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wrong: str,
+) -> None:
+    folder = tmp_path / "deployment"
+    shutil.copytree(hubspot_only(), folder)
+    mine = replace(config, deployment=folder)
+    run(mine)
+    for name, value in config.env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("SEAMJOIN_DEPLOYMENT", str(folder))
+    toml = (folder / "seamjoin.toml").read_text()
+    if wrong == "a missing token":
+        monkeypatch.setenv("SEAMJOIN_HUBSPOT_TOKEN", "")
+    elif wrong == ".env":
+        (folder / ".env").write_text("not a setting\n")
+    else:
+        (folder / "seamjoin.toml").write_text(toml.replace("timezone", "zone"))
+    assert cli.main(["sync"]) == 2
+    (folder / "seamjoin.toml").write_text(toml)
+    (folder / ".env").unlink(missing_ok=True)
+    assert answer() == (STOPPED.format("ConfigError"), NOW, stale())
+    capsys.readouterr()
+    assert status() == 1
+    assert "settings, views and questions: latest sync " in (out := capsys.readouterr().out)
+    assert out.count("failed (ConfigError)") == 1 and out.count(": ok") == 2
+    run(mine, SYNC_AT + HOUR)
+    assert_good(NOW + HOUR, capsys)
+
+
+def test_a_refused_sync_without_a_database_address_writes_nowhere(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # an empty address would be read as the machine's default database
+    monkeypatch.setenv("SEAMJOIN_DEPLOYMENT", str(hubspot_only()))
+    monkeypatch.setenv("SEAMJOIN_DB_URL", " ")
+    marked: list[Any] = []
+    monkeypatch.setattr(sync, "_mark", lambda *a: marked.append(a))
+    assert cli.main(["sync"]) == 2 and not marked
+
+
+@pytest.mark.parametrize("where", ["the copy is checked", "the questions are checked"])
+def test_a_sync_that_lost_its_lock_never_says_ok(
+    config: Config, admin: Any, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    run(config)
+    module, name, *_ = STEPS[where]
+    real = getattr(module, name)
+
+    def cut(*args: Any) -> Any:
+        result = real(*args)
+        with admin.cursor() as cur:
+            cur.execute(
+                "SELECT pg_terminate_backend(pid) FROM pg_locks WHERE relation = %s::regclass",
+                (sync.LOCK,),
+            )
+            assert cur.rowcount == 1
+        admin.commit()
+        return result
+
+    with monkeypatch.context() as patched:
+        patched.setattr(module, name, cut)
+        with pytest.raises(sync.SyncFailed, match="another may have run at the same time"):
+            run(config, SYNC_AT + HOUR)
+    warning, as_of, _ = answer()
+    if where == "the copy is checked":
+        assert warning == f"{FAILED.format('SyncFailed')} {STOPPED.format('SyncFailed')}"
+        assert as_of == NOW
+    else:
+        assert warning == STOPPED.format("SyncFailed") and as_of == NOW + HOUR
+    assert status() == 1
+    run(config, SYNC_AT + 2 * HOUR)
+    assert answer()[0] is None
+
+
+def watched(monkeypatch: pytest.MonkeyPatch, look: Any) -> None:
+    """`look(statement)` before and after every statement any connection of the sync runs. What
+    another connection sees then is what a sync stopped at that point leaves behind."""
+    connect = psycopg2.connect
+
+    class Cursor(psycopg2.extensions.cursor):  # type: ignore[misc]
+        def execute(self, query: Any, args: Any = None) -> None:
+            text = query.decode() if isinstance(query, bytes) else str(query)
+            look(text)
+            super().execute(query, args)
+            look(text)
+
+    monkeypatch.setattr(
+        psycopg2, "connect", lambda *a, **k: connect(*a, **{**k, "cursor_factory": Cursor})
+    )
+
+
+def test_no_point_inside_a_load_shows_stages_or_owners_half_replaced(
+    config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run(config)
+    shown = "SELECT * FROM business.open_deals ORDER BY deal_id"
+    before = rows(SYNC_URL, shown)
+    assert before and all(d[2] and d[4] for d in before)  # a stage and a manager's name
+    seen: list[tuple[str, bool]] = []
+    other = psycopg2.connect(SYNC_URL, options="-c lock_timeout=1s")
+    with closing(other), monkeypatch.context() as patched:
+        other.autocommit = True
+        asking, cur = threading.Lock(), other.cursor()
+
+        def look(text: str) -> None:
+            with asking:  # dlt loads several tables at once
+                try:
+                    cur.execute(shown)
+                    seen.append((text, cur.fetchall() == before))
+                except psycopg2.errors.LockNotAvailable:  # a tool would wait here
+                    seen.append((text, False))
+
+        watched(patched, look)
+        run(config, SYNC_AT + HOUR)  # nothing changed in HubSpot
+    assert [text for text, same in seen if not same] == []
+    for table in ("hubspot_deal_stages", "hubspot_owners"):  # both were replaced meanwhile
+        assert any("DELETE FROM" in text and f'"{table}"' in text for text, _ in seen), table
+
+
+def test_a_reader_open_across_a_load_keeps_its_stages_and_owners(
+    config: Config, state: HubSpotState
+) -> None:
+    run(config)
+    shown = "SELECT * FROM business.open_deals ORDER BY deal_id"
+    before = rows(MCP_URL, shown)
+    with closing(server_connection()) as reader, reader.cursor() as cur:
+        cur.execute("SELECT 1 FROM business.freshness")  # the snapshot, as in a tool's call
+        stages = state.pipelines[0]["stages"]
+        gone = stages.pop(next(i for i, s in enumerate(stages) if s["label"] == before[0][2]))
+        state.owners.pop()
+        run(config, SYNC_AT + HOUR)
+        cur.execute(shown)
+        assert cur.fetchall() == before
+    after = rows(MCP_URL, shown)
+    # what HubSpot no longer lists is gone from the copy
+    assert gone["label"] in {d[2] for d in before} - {d[2] for d in after}
+    assert len({d[4] for d in after}) == len({d[4] for d in before})  # one name became NULL
+    assert None in {d[4] for d in after} and None not in {d[4] for d in before}
+
+
+def test_the_last_owner_gone_leaves_no_owner(config: Config, state: HubSpotState) -> None:
+    run(config)
+    state.owners.clear()
+    run(config, SYNC_AT + HOUR)
+    assert rows(SYNC_URL, "SELECT count(*) FROM raw.hubspot_owners") == [(0,)]
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "BEGIN; CREATE VIEW core.mine AS SELECT 1 AS one; COMMIT;",
+        "CREATE VIEW core.mine AS SELECT 1 AS one; COMMIT;",
+        "ROLLBACK; CREATE VIEW core.mine AS SELECT 1 AS one;",
+    ],
+)
+@pytest.mark.parametrize("kind", ["translate", "questions"])
+def test_a_file_that_ends_the_transaction_is_named_and_the_old_views_stay(
+    config: Config, tmp_path: Path, kind: str, text: str
+) -> None:
+    folder = deployment(tmp_path, mine=(SQL, TOML))
+    (folder / "translate").mkdir()
+    mine = replace(config, deployment=folder)
+    run(mine)
+    before = rows(SYNC_URL, VIEWDEFS)
+    path = folder / kind / "mine.sql"
+    path.write_text(text + ("\n" + SQL if kind == "questions" else ""))
+    (folder / "translate" / "nope.sql").write_text("CREATE VIEW core.nope AS SELECT * FROM nope;")
+    with pytest.raises(ConfigError) as e:
+        run(mine, SYNC_AT + HOUR)
+    file = f"{kind}/mine.sql: BEGIN, COMMIT and ROLLBACK may not be in it"
+    if kind == "questions":
+        (folder / "translate" / "nope.sql").unlink()
+        with pytest.raises(ConfigError) as e:
+            run(mine, SYNC_AT + HOUR)
+    assert file in str(e.value) and "\n" not in str(e.value)
+    assert rows(SYNC_URL, VIEWDEFS) == before
+    assert answer()[1:] == (NOW + HOUR, stale(NOW + HOUR))
+
+
+def test_status_leaves_out_what_the_folder_no_longer_names(
+    config: Config, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run(config)
+    with closing(psycopg2.connect(SYNC_URL)) as c:
+        record(c, [Run("postgres", "removed", 0, error="RuntimeError"), Run("postgres", "sync", 0)])
+    assert status() == 0
+    assert "postgres" not in capsys.readouterr().out
+    # a table may be called sync: only seamjoin's own row of that name is about a refusal
+    assert ("postgres", "sync") in {r[:2] for r in rows(SYNC_URL, LATEST)}
 
 
 OLD_FRESHNESS = """
@@ -401,13 +681,15 @@ def test_an_older_database_answers_and_the_next_sync_brings_it_up_to_date(
             HubSpot, "owners", lambda s: ({**o, "email": "o@example.org"} for o in real_owners(s))
         )
         before.setattr(layers, "sql_texts", old_texts)
+        before.setattr(hubspot.source, "WHOLE", "replace")
         run(config)
     emails = "SELECT count(email) FROM raw.hubspot_owners"
     assert rows(SYNC_URL, emails)[0][0] > 0
     with psycopg2.connect(SYNC_URL) as c, c.cursor() as cur:
         cur.execute("DELETE FROM meta.sync_runs WHERE source = 'seamjoin'")
     c.close()
-    assert_good(NOW, capsys)
+    # the server is new, the views are not
+    assert answer() == (DIFFERENT, NOW, stale())
     run(config, SYNC_AT + HOUR)
     assert_good(NOW + HOUR, capsys)
     assert rows(SYNC_URL, emails) == [(0,)]

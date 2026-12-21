@@ -481,21 +481,23 @@ def test_status_shows_each_source_the_views_and_the_refusal(
 ) -> None:
     from seamjoin import cli
 
-    assert cli.status(SYNC_URL) == 1
+    assert cli.status(config) == 1
     assert capsys.readouterr().out == "No sync has run yet.\n"
     run(config)
-    sync._record_failure(config, ms(SYNC_AT), "SyncAlreadyRunning", {"seamjoin": (sync.REFUSED,)})
-    assert cli.status(SYNC_URL) == 0
+    sync._record_failure(
+        config.db_url, ms(SYNC_AT), "SyncAlreadyRunning", {"seamjoin": (sync.REFUSED,)}
+    )
+    assert cli.status(config) == 0
     out = capsys.readouterr().out.splitlines()
     assert [line.split(":")[0] for line in out[:3]] == [
         "hubspot contacts",
         "hubspot deals",
-        "views and questions",
+        "settings, views and questions",
     ]
     assert all(line.endswith(": ok") for line in out[:3]) and len(out) == 4
     assert out[3].startswith("Latest refused sync (another was running): ")
-    sync._record_failure(config, ms(SYNC_AT), "PipelineStepFailed", {"hubspot": ("deals",)})
-    assert cli.status(SYNC_URL) == 1
+    sync._record_failure(config.db_url, ms(SYNC_AT), "PipelineStepFailed", {"hubspot": ("deals",)})
+    assert cli.status(config) == 1
     assert "failed (PipelineStepFailed)" in capsys.readouterr().out
 
 

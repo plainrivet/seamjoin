@@ -812,7 +812,6 @@ def test_the_pattern_accepts_only_names_dlt_leaves_alone() -> None:
 @pytest.mark.parametrize(
     ("toml", "message"),
     [
-        (TOML.replace("visits", "sync"), "`sync` is meta's name for a refused sync"),
         (TOML.replace("visits", "visits_"), "table name [postgres.visits_]"),
         (TOML.replace('"id"', '"id_"', 1), "key must be lowercase letters"),
         (TOML.replace("{columns}", '["a__b"]'), "column 'a__b'"),

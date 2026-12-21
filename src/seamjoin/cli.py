@@ -8,7 +8,8 @@ from typing import Any
 
 import psycopg2  # type: ignore[import-untyped]
 
-from seamjoin.config import FOLDER, ConfigError, add_env_file, load
+from seamjoin.config import FOLDER, Config, ConfigError, add_env_file, load
+from seamjoin.connectors import configured
 from seamjoin.meta import LATEST, OWN, REFUSED, STARTED, VIEWS
 from seamjoin.sync import SyncAlreadyRunning
 
@@ -19,25 +20,31 @@ the environment does not already set (or sets empty): a variable set in the envi
 
 Exit codes: 0 done and every check ok; 1 a check not ok, the database cannot be reached, or any
 other failure (printed as a traceback); 2 configuration or usage error (argparse uses 2 too);
-3 another sync is running."""
+3 another sync is running.
+
+A sync stopped by a wrong setting is told by `status` and by every answer until a sync succeeds.
+Only this command tells it when it got no right SEAMJOIN_DB_URL (one in the .env of a folder not
+given or not found, say) or when no sync has run yet."""
 
 REFUSAL = (
-    f"SELECT finished_at FROM meta.sync_runs WHERE object = '{REFUSED}' ORDER BY id DESC LIMIT 1"
+    "SELECT finished_at FROM meta.sync_runs"
+    f" WHERE (source, object) = ('{OWN}', '{REFUSED}') ORDER BY id DESC LIMIT 1"
 )
 
 
-def status(db_url: str) -> int:
-    """Per source and object: data as of the last finished check and the latest sync's outcome;
-    the same outcome for the views; then the latest sync refused because another was running. 0
-    when every latest outcome is ok, 1 otherwise (also while a sync runs) or when none has run.
-    Reads meta, not business.freshness, which the first good sync builds."""
-    with closing(psycopg2.connect(db_url, connect_timeout=5)) as conn, conn.cursor() as cur:
+def status(config: Config) -> int:
+    """Per source and object the folder names: data as of the last finished check and the latest
+    sync's outcome; the same outcome for the views; then the latest sync refused because another was
+    running. 0 when every latest outcome is ok, 1 otherwise (also while a sync runs) or when none
+    has run. Reads meta, not business.freshness, which the first good sync builds."""
+    named = {(c.NAME, o) for c in configured(config.settings) for o in c.objects(config.settings)}
+    with closing(psycopg2.connect(config.db_url, connect_timeout=5)) as conn, conn.cursor() as cur:
         cur.execute("SELECT to_regclass('meta.sync_runs') IS NOT NULL")
         if not cur.fetchone()[0]:
             print("No sync has run yet.")
             return 1
         cur.execute(LATEST)
-        latest: list[Any] = cur.fetchall()
+        latest: list[Any] = [r for r in cur.fetchall() if r[:2] in named | {(OWN, VIEWS)}]
         cur.execute(REFUSAL)
         refused = cur.fetchone()
     for source, obj, as_of, finished, ok, lost, empty, error in latest:
@@ -53,7 +60,7 @@ def status(db_url: str) -> int:
             else f"{lost} record(s) lost"
         )
         what = (
-            "views and questions:"
+            "settings, views and questions:"
             if (source, obj) == (OWN, VIEWS)
             else f"{source} {obj}: data as of {as_of or 'never'};"
         )
@@ -83,7 +90,7 @@ def main(argv: list[str] | None = None) -> int:
 
             return sync.main()
         add_env_file(os.environ)
-        return status(load(os.environ).db_url)
+        return status(load(os.environ))
     except ConfigError as e:
         print(f"seamjoin: {e}", file=sys.stderr)
         return 2

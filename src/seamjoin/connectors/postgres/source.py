@@ -17,10 +17,9 @@ is in this file.
 Limits: the key list of a table is one statement, held in memory, so a table too large to list
 within `statement_timeout` fails every sync; one failing table fails the whole source (the sync
 raises, every table is marked not ok); a table or column taken out of seamjoin.toml stays in
-`raw` as it was, `status` keeps showing that table's last run, and a view over it keeps reading
-the old rows. Not covered: a primary key of more than one column; schemas other than the search
-path's; dates and times psycopg2 cannot read (`infinity`, years past 9999); a source table
-renamed while a sync runs.
+`raw` as it was, `status` no longer shows it, and a view over it keeps reading the old rows.
+Not covered: a primary key of more than one column; schemas other than the search path's; dates and
+times psycopg2 cannot read (`infinity`, years past 9999); a source table renamed while a sync runs.
 """
 
 from collections.abc import Iterator

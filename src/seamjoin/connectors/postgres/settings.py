@@ -12,8 +12,7 @@ Names are lowercase letters and digits joined by single underscores, starting wi
 rewrites others in `raw` (a trailing or doubled underscore, anything else outside the pattern), and
 reconciliation would look for a table that is not there. tests/test_postgres_connector.py runs
 dlt's own normaliser over every name of up to six characters of `a`, `b`, `1` and `_` that the
-pattern accepts, and over names of the longest length. A table may not be called `sync`: meta
-uses that object for a refused sync.
+pattern accepts, and over names of the longest length.
 
 Choose a key that is not personal data (a number or a uuid, not an email): `meta.sync_runs` keeps
 the first 20 keys of rows a sync found lost, also after the row is deleted.
@@ -31,7 +30,6 @@ TABLE_KEYS = {"key", "changed", "columns"}
 IDENTIFIER = re.compile(
     r"(?=.{1,54}$)[a-z][0-9a-z]*(?:_[0-9a-z]+)*", re.ASCII
 )  # with `postgres_`: <= 63
-REFUSED_TABLE = "sync"
 
 
 @dataclass(frozen=True)
@@ -77,10 +75,6 @@ def settings(config: Config) -> tuple[str, tuple[Table, ...]]:
     for name in objects(config.settings):
         got = section[name]
         _name(name, f"the table name [postgres.{name}]")
-        if name == REFUSED_TABLE:
-            raise ConfigError(
-                "seamjoin.toml: [postgres.sync]: `sync` is meta's name for a refused sync"
-            )
         if not isinstance(got, dict):
             raise ConfigError(f"seamjoin.toml: [postgres.{name}] must be a table")
         unknown = sorted(set(got) - TABLE_KEYS)

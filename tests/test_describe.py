@@ -12,6 +12,7 @@ import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 from deployment import DEMO, hubspot_only, server
@@ -28,7 +29,8 @@ from test_layers import (
     state,
 )
 
-from seamjoin.config import Config, ConfigError
+from seamjoin import questions
+from seamjoin.config import Config, ConfigError, read_settings
 from seamjoin.mcp import server as srv
 from seamjoin.mcp.server import build_server
 
@@ -104,7 +106,9 @@ def both(tmp_path: Path) -> Any:
     for path in (folder / "questions").iterdir():
         if path.stem not in ("stale_deals", "deals_and_visits"):
             path.unlink()
-    return build_server(folder)
+    synced = questions.fingerprint(hubspot_only(), read_settings(hubspot_only()))
+    with patch.object(srv, "fingerprint", lambda *_: synced):  # as if this folder had been synced
+        return build_server(folder)
 
 
 def describe(target: Any, **args: Any) -> Any:

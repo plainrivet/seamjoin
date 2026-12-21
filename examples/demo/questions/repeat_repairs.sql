@@ -50,9 +50,12 @@ with_deal AS (
 checked AS (
     -- the contacts of the client that have a deal: a sure client is listed with none, an
     -- ambiguous one is listed whatever its candidates have
-    SELECT f.*, ARRAY(SELECT p FROM unnest(f.contacts) AS p
-                      WHERE p IN (SELECT person_id FROM with_deal) ORDER BY p) AS deal_contacts
+    SELECT f.*, coalesce(h.deal_contacts, ARRAY[]::text[]) AS deal_contacts
     FROM frequent f
+    LEFT JOIN (SELECT client_id, array_agg(p ORDER BY p) AS deal_contacts
+               FROM frequent CROSS JOIN LATERAL unnest(contacts) AS p
+               JOIN with_deal ON person_id = p
+               GROUP BY client_id) h USING (client_id)
 ),
 listed AS (
     SELECT * FROM checked WHERE match = 'ambiguous' OR cardinality(deal_contacts) = 0

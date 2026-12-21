@@ -8,6 +8,7 @@ import os
 import sys
 import time
 from contextlib import closing, suppress
+from types import ModuleType
 from typing import Any
 
 import dlt
@@ -50,9 +51,7 @@ def run(config: Config, *, now_ms: int | None = None, **clients: Any) -> list[Ru
 
 
 def _run_all(config: Config, now_ms: int | None, clients: dict[str, Any]) -> list[Run]:
-    connectors = configured(config.settings)
-    for connector in connectors:  # a configuration error stops the sync before meta is written
-        connector.check(config)
+    connectors = _checked(config)  # a configuration error stops the sync before meta is written
     upper_ms = (now_ms if now_ms is not None else int(time.time() * 1000)) - SEARCH_LAG_MS
     options: dict[str, Any] = (
         {"pipelines_dir": config.pipelines_dir} if config.pipelines_dir else {}
@@ -61,16 +60,16 @@ def _run_all(config: Config, now_ms: int | None, clients: dict[str, Any]) -> lis
     try:
         guard = _lock(config.db_url)  # before dlt: two syncs would share its working folder
     except SyncAlreadyRunning as e:
-        _record_failure(config, upper_ms, type(e).__name__, {OWN: (REFUSED,)})
+        _record_failure(config.db_url, upper_ms, type(e).__name__, {OWN: (REFUSED,)})
         raise
     except Exception as e:
-        _record_failure(config, upper_ms, type(e).__name__, objects)
+        _record_failure(config.db_url, upper_ms, type(e).__name__, objects)
         raise
     runs: list[Run] = []
     failed: Exception | None = None
     try:
         # Before anything in raw can change; what stays unfinished keeps this mark (see meta).
-        _mark(config, upper_ms, STARTED, {**objects, OWN: (VIEWS,)})
+        _mark(config.db_url, upper_ms, STARTED, {**objects, OWN: (VIEWS,)})
         for connector in connectors:
             # A connector's failure is recorded for its objects only; the next connector still
             # runs, and the sync then raises the first failure.
@@ -78,22 +77,27 @@ def _run_all(config: Config, now_ms: int | None, clients: dict[str, Any]) -> lis
                 load = _loader(connector.NAME, config, options)
                 with closing(psycopg2.connect(config.db_url)) as conn:
                     done = connector.sync(config, load, conn, upper_ms, clients)
+                    _check_lock(guard)
                     record(conn, done)
                 runs += done
             except Exception as e:  # noqa: BLE001 - recorded; the first is raised below
                 _record_failure(
-                    config, upper_ms, type(e).__name__, {connector.NAME: objects[connector.NAME]}
+                    config.db_url,
+                    upper_ms,
+                    type(e).__name__,
+                    {connector.NAME: objects[connector.NAME]},
                 )
                 failed = failed or e
         # Also after a connector's failure: the other sources' questions follow their files. A
-        # failure here keeps the old views, which read raw live.
+        # failure here keeps the old views, which read raw live: `record` commits all of it.
         try:
             with closing(psycopg2.connect(config.db_url)) as conn:
                 layers.build(conn, layers.sql_texts(config))
                 layers.check_questions(conn, config)
+                _check_lock(guard)
                 record(conn, [Run(OWN, VIEWS, upper_ms)])
         except Exception as e:
-            _record_failure(config, upper_ms, type(e).__name__, {OWN: (VIEWS,)})
+            _record_failure(config.db_url, upper_ms, type(e).__name__, {OWN: (VIEWS,)})
             if not failed:
                 if isinstance(e, ConfigError):  # the exit code is the same; the load is done
                     raise ConfigError(
@@ -105,6 +109,14 @@ def _run_all(config: Config, now_ms: int | None, clients: dict[str, Any]) -> lis
         return runs
     finally:
         guard.close()
+
+
+def _checked(config: Config) -> list[ModuleType]:
+    """The configured connectors, their settings checked."""
+    connectors = configured(config.settings)
+    for connector in connectors:
+        connector.check(config)
+    return connectors
 
 
 def _loader(name: str, config: Config, options: dict[str, Any]) -> Any:
@@ -172,6 +184,19 @@ def _lock(db_url: str) -> Any:
     return guard
 
 
+def _check_lock(guard: Any) -> None:
+    """Before a row says ok. The lock lives as long as its connection: if that broke, another sync
+    may have run, and changed `raw`, beside this one."""
+    try:
+        with guard.cursor() as cur:
+            cur.execute("SELECT 1")
+    except psycopg2.Error:
+        raise SyncFailed(
+            "the connection that kept other syncs out was lost, so another may have run at the same"
+            " time: this one does not count as finished"
+        ) from None
+
+
 def _delete_loaded_files(pipeline: Any) -> None:
     """dlt keeps a compressed copy of every loaded package in its working folder (~/.dlt/pipelines
     by default) and never removes it: personal data would outlive its deletion from HubSpot and
@@ -183,26 +208,33 @@ def _delete_loaded_files(pipeline: Any) -> None:
         pipeline._get_load_storage().delete_loaded_package(load_id)
 
 
-def _mark(config: Config, upper_ms: int, error: str, objects: dict[str, tuple[str, ...]]) -> None:
+def _mark(db_url: str, upper_ms: int, error: str, objects: dict[str, tuple[str, ...]]) -> None:
     """One row per object, `objects` being those of each source."""
-    with closing(psycopg2.connect(config.db_url, connect_timeout=5)) as conn:
+    with closing(psycopg2.connect(db_url, connect_timeout=5)) as conn:
         record(
             conn, [Run(s, o, upper_ms, error=error) for s, names in objects.items() for o in names]
         )
 
 
 def _record_failure(
-    config: Config, upper_ms: int, error: str, objects: dict[str, tuple[str, ...]]
+    db_url: str, upper_ms: int, error: str, objects: dict[str, tuple[str, ...]]
 ) -> None:
     """Best effort: when the database itself is down there is nowhere to write, and the mark of
     the start stands."""
     with suppress(psycopg2.Error):
-        _mark(config, upper_ms, error, objects)
+        _mark(db_url, upper_ms, error, objects)
 
 
 def main() -> int:
-    add_env_file(os.environ)
-    runs = run(load(os.environ))
+    try:
+        add_env_file(os.environ)
+        config = load(os.environ)
+        _checked(config)
+    except ConfigError as e:  # told by answers and `status` too, when the database is known
+        if url := os.environ.get("SEAMJOIN_DB_URL", "").strip():
+            _record_failure(url, int(time.time() * 1000), type(e).__name__, {OWN: (VIEWS,)})
+        raise
+    runs = run(config)
     for r in runs:
         print(f"{r.source} {r.object}: source {r.source_count}, raw {r.raw_count}, "
               f"deleted {r.deleted}, lost {len(r.lost_ids)}, {'ok' if r.ok else 'NOT OK'}")  # fmt: skip
