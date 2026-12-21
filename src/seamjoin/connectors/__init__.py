@@ -1,5 +1,6 @@
-"""Connectors. Each is a package with NAME, OBJECTS, `check` (its settings, before the sync
-writes anything), `sync` and a `core.sql`; none imports another. A deployment uses those whose NAME is a section of its seamjoin.toml."""
+"""Connectors. Each is a package with NAME, `objects(config)` (the names its meta rows carry),
+`check` (its settings, before the sync writes anything), `sync` and a `core.sql`; none imports
+another. A deployment uses those whose NAME is a section of its seamjoin.toml."""
 
 from types import ModuleType
 from typing import Any

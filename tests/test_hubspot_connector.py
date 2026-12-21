@@ -645,7 +645,9 @@ def test_a_connector_failure_is_recorded_for_that_connector_only(
     def broken(*_: Any) -> list[Run]:
         raise RuntimeError("other source unreachable")
 
-    other = SimpleNamespace(NAME="other", OBJECTS=("things",), check=lambda _: None, sync=broken)
+    other = SimpleNamespace(
+        NAME="other", objects=lambda _: ("things",), check=lambda _: None, sync=broken
+    )
     monkeypatch.setattr(connectors, "CONNECTORS", (other, hubspot))  # the failing one first
     both = replace(config, settings={**config.settings, "other": {}})
     with pytest.raises(RuntimeError, match="other source unreachable"):

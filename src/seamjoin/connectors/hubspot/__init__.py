@@ -17,10 +17,16 @@ from seamjoin.connectors.hubspot.source import (
 from seamjoin.meta import Run
 
 __all__ = [
-    "NAME", "OBJECTS", "HubSpot", "SyncError", "check", "reconcile", "reread", "resources", "sync",
+    "NAME", "HubSpot", "SyncError", "check", "objects", "reconcile", "reread",
+    "resources", "sync",
 ]  # fmt: skip
 
 NAME = "hubspot"
+
+
+def objects(config: Config) -> tuple[str, ...]:
+    """The objects its meta rows are about: fixed for HubSpot."""
+    return OBJECTS
 
 
 def check(config: Config) -> None:

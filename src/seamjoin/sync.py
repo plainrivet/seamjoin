@@ -49,7 +49,9 @@ def run(config: Config, *, now_ms: int | None = None, **clients: Any) -> list[Ru
         _record_failure(config, upper_ms, type(e).__name__, {"seamjoin": (REFUSED,)})
         raise
     except Exception as e:
-        _record_failure(config, upper_ms, type(e).__name__, {c.NAME: c.OBJECTS for c in connectors})
+        _record_failure(
+            config, upper_ms, type(e).__name__, {c.NAME: c.objects(config) for c in connectors}
+        )
         raise
     runs: list[Run] = []
     failed: Exception | None = None
@@ -64,7 +66,7 @@ def run(config: Config, *, now_ms: int | None = None, **clients: Any) -> list[Ru
                     runs += connector.sync(config, load, conn, upper_ms, clients)
             except Exception as e:  # noqa: BLE001 - recorded; the first is raised below
                 _record_failure(
-                    config, upper_ms, type(e).__name__, {connector.NAME: connector.OBJECTS}
+                    config, upper_ms, type(e).__name__, {connector.NAME: connector.objects(config)}
                 )
                 failed = failed or e
         if failed:
