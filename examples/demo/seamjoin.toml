@@ -16,7 +16,8 @@ token_env = "SEAMJOIN_HUBSPOT_TOKEN"
 [hubspot.stage_groups]
 after_inspection = ["inspection", "estimate"]
 
-# The fields read into raw, each "text" or "time"; the last-modified field is required. Every
+# The fields read into raw, each "text" or "time"; those below are all required (seamjoin's own
+# views read them), others may be added. Every
 # field must exist in HubSpot (checked at the start of each sync); after a change to this list
 # the next sync reads every record once, so existing rows get an added field.
 [hubspot.contacts]

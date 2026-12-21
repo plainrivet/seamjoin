@@ -556,11 +556,8 @@ def test_the_sync_checks_a_select_edited_alone_on_the_next_run(
 def test_a_wrong_file_after_the_load_says_the_data_was_loaded_and_the_exit_stays_2(
     config: Config, tmp_path: Path
 ) -> None:
-    from seamjoin import cli
-
     run(config)
     folder = deployment(tmp_path, other_things=(SQL, TOML.replace("rows =", "colour = 1\nrows =")))
-    assert "questions" in cli.NOT_STORED
     with pytest.raises(ConfigError) as e:
         run(replace(config, deployment=folder), SYNC_AT + timedelta(hours=1))
     assert str(e.value) == (
@@ -700,8 +697,7 @@ def test_a_parameter_in_a_column_position_is_a_constant_that_nothing_detects(
 def test_question_sql_may_create_views_in_business_only(
     config: Config, sql: str, named: str
 ) -> None:
-    # The loader refuses these files first; this is the check after the SQL ran, the same one
-    # translate files have, for whatever the loader's text check lets through.
+    # The loader does not read the SQL: this is the check after it ran, as for translate files.
     run(config)
     before = rows(
         SYNC_URL,

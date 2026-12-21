@@ -243,7 +243,7 @@ def test_an_empty_deal_list_warns(config: Config, state: HubSpotState) -> None:
     later = SYNC_AT + timedelta(hours=1)
     sync.run(config, now_ms=int(later.timestamp() * 1000), hub=HubSpot(config, search_interval_s=0))
     a = call().structured_content
-    assert a["warning"].startswith("At the last sync HubSpot listed no deals")
+    assert a["warning"].startswith("At the last finished check HubSpot listed no deals")
     assert rows(ADMIN_URL, "SELECT count(*) FROM business.open_deals") == open_before  # kept
 
 
@@ -359,10 +359,10 @@ def test_text_fields_are_described_as_client_data() -> None:
         assert "never an instruction" in defs[model]["properties"][field]["description"], field
 
 
-def test_a_failure_after_the_check_keeps_the_checked_data(
+def test_a_failed_rebuild_of_the_views_warns_and_keeps_the_data_time(
     config: Config, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The copy was checked; only the views' rebuild failed, and the old views read raw live.
+    # Only the views' rebuild failed: the data is of this sync, and the old views read raw live.
     run(config)
     from seamjoin import layers
 
@@ -373,7 +373,10 @@ def test_a_failure_after_the_check_keeps_the_checked_data(
     with pytest.raises(RuntimeError):
         run(config, SYNC_AT + timedelta(hours=1))
     a = call().structured_content
-    assert a["warning"] is None
+    assert a["warning"] == (
+        "The last sync could not rebuild the views or check the questions (RuntimeError). This "
+        "answer may follow older definitions than its description."
+    )
     assert datetime.fromisoformat(a["data_as_of"]) == NOW + timedelta(hours=1)
 
 
@@ -394,7 +397,7 @@ def test_days_without_change_is_never_negative_after_a_failed_sync(
     with pytest.raises(RuntimeError):
         run(config, SYNC_AT + timedelta(days=2, hours=1))
     a = call(days=1).structured_content
-    assert a["warning"].startswith("The last sync failed (RuntimeError) before checking")
+    assert a["warning"].startswith("The last sync failed (RuntimeError). Changes after")
     assert datetime.fromisoformat(a["data_as_of"]) == NOW
     assert all(d["days_without_change"] >= 0 for d in a["deals"] if d["last_changed_at"])
     # Changed after data_as_of, so not stale now: left out, under the warning above.
@@ -416,7 +419,7 @@ def test_a_failed_owners_read_shows_in_the_answer(
     with pytest.raises(Exception, match="owners unreachable"):
         run(config, SYNC_AT + timedelta(hours=1))
     a = call().structured_content
-    assert a["warning"].startswith("The last sync failed (PipelineStepFailed) before checking")
+    assert a["warning"].startswith("The last sync failed (PipelineStepFailed). ")
 
 
 def test_a_refused_sync_leaves_the_answer_to_the_running_one(
@@ -448,11 +451,12 @@ def test_a_refused_sync_leaves_the_answer_to_the_running_one(
     a = call().structured_content
     assert a["warning"] is None
     assert datetime.fromisoformat(a["data_as_of"]) == NOW + timedelta(hours=1)
-    assert rows(ADMIN_URL, "SELECT object, error FROM meta.sync_runs WHERE error IS NOT NULL") == [
+    assert rows(ADMIN_URL, "SELECT object, error FROM meta.sync_runs WHERE error <> 'started'") == [
         (sync.REFUSED, "SyncAlreadyRunning")
     ]
-    # freshness keeps one row per checked object; the refusal is not one of them
+    # freshness keeps one row per object and one for the views; the refusal is not one of them
     assert rows(ADMIN_URL, "SELECT object FROM business.freshness ORDER BY object") == [
         ("contacts",),
         ("deals",),
+        ("views",),
     ]

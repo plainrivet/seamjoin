@@ -8,17 +8,11 @@ from typing import Any
 from seamjoin.config import Config
 from seamjoin.connectors.postgres.raw import changed, check_raw
 from seamjoin.connectors.postgres.reconcile import at, reconcile
-from seamjoin.connectors.postgres.settings import NAME, settings
+from seamjoin.connectors.postgres.settings import NAME, objects, settings
 from seamjoin.connectors.postgres.source import Source, SyncError
 from seamjoin.meta import Run
 
 __all__ = ["NAME", "Source", "SyncError", "check", "objects", "reconcile", "sync"]
-
-
-def objects(config: Config) -> tuple[str, ...]:
-    """The tables of seamjoin.toml: the names its meta rows carry, also for a sync that fails
-    before this connector runs (sync.py records those)."""
-    return tuple(t.name for t in settings(config)[1])
 
 
 def check(config: Config) -> None:

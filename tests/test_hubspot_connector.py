@@ -42,6 +42,8 @@ ANCHOR = SYNC_AT - timedelta(days=1)
 PROPERTIES = tomllib.loads((DEMO / "seamjoin.toml").read_text())["hubspot"]  # fields per object
 
 
+# The results of the source's syncs, without the marks of their start (test_state.py)
+RESULTS = "FROM meta.sync_runs WHERE source <> 'seamjoin' AND error IS DISTINCT FROM 'started'"
 TABLES = ("hubspot_contacts", "hubspot_deals", "hubspot_owners", "hubspot_deal_stages")
 V, TS = "character varying", "timestamp with time zone"
 RAW_TYPES = {
@@ -53,7 +55,7 @@ RAW_TYPES = {
         "id": V, "dealname": V, "dealstage": V, "pipeline": V, "hubspot_owner_id": V,
         "createdate": TS, "hs_lastmodifieddate": TS,
     },
-    "hubspot_owners": {"id": V, "first_name": V, "last_name": V, "email": V},
+    "hubspot_owners": {"id": V, "first_name": V, "last_name": V},
     "hubspot_deal_stages": {
         "pipeline_id": V, "id": V, "label": V, "display_order": "bigint", "is_closed": "boolean",
         "stage_group": V,
@@ -123,13 +125,11 @@ def test_first_sync_copies_everything(conn: Any, state: HubSpotState, config: Co
     assert_in_step(conn, state, runs)
     assert ARCHIVED_DEAL_ID not in raw_ids(conn, "deals")
     with conn.cursor() as cur:
-        cur.execute("SELECT id, first_name, last_name, email FROM raw.hubspot_owners ORDER BY id")
-        assert cur.fetchall() == [
-            (m.id, m.first_name, m.last_name, m.email) for m in COMPANY.managers
-        ]
+        cur.execute("SELECT id, first_name, last_name FROM raw.hubspot_owners ORDER BY id")
+        assert cur.fetchall() == [(m.id, m.first_name, m.last_name) for m in COMPANY.managers]
         cur.execute("SELECT id FROM raw.hubspot_deal_stages WHERE is_closed ORDER BY id")
         assert [r[0] for r in cur.fetchall()] == ["declined", "done"]
-        cur.execute("SELECT ok, as_of FROM meta.sync_runs ORDER BY id")
+        cur.execute(f"SELECT ok, as_of {RESULTS} ORDER BY id")
         rows = cur.fetchall()
     assert [r[0] for r in rows] == [True, True]
     assert rows[0][1] == SYNC_AT - timedelta(minutes=5)  # the search-lag margin
@@ -266,9 +266,6 @@ def test_reconcile_reports_absent_and_stale_records(
         ("deals", tuple(sorted([absent, stale]))),
     ]
     assert not runs[1].ok
-    with conn.cursor() as cur:
-        cur.execute("SELECT object, lost, lost_ids, ok FROM meta.sync_runs ORDER BY id DESC")
-        assert cur.fetchone() == ("deals", 2, sorted([absent, stale]), False)
 
 
 def test_empty_source_list_deletes_nothing(conn: Any, state: HubSpotState, config: Config) -> None:
@@ -345,7 +342,7 @@ def test_empty_stage_list_stops_the_sync_and_keeps_the_stages(
     with conn.cursor() as cur:
         cur.execute("SELECT id FROM raw.hubspot_deal_stages WHERE is_closed ORDER BY id")
         assert [r[0] for r in cur.fetchall()] == ["declined", "done"]
-        cur.execute("SELECT error FROM meta.sync_runs ORDER BY id DESC LIMIT 1")
+        cur.execute(f"SELECT error {RESULTS} ORDER BY id DESC LIMIT 1")
         assert cur.fetchone() == ("PipelineStepFailed",)
 
 
@@ -523,11 +520,9 @@ def test_a_lost_record_is_read_again_by_the_same_sync(
     with conn.cursor() as cur:
         cur.execute("SELECT dealname FROM raw.hubspot_deals WHERE id = %s", (stale,))
         assert cur.fetchone() == (state.records["deals"][stale].props["dealname"],)
-        cur.execute("SELECT object, lost, ok FROM meta.sync_runs ORDER BY id")
-        # first sync; this sync's check (both lost); the check after the second read
-        assert cur.fetchall()[2:] == [
-            ("contacts", 0, True), ("deals", 2, False), ("contacts", 0, True), ("deals", 0, True),
-        ]  # fmt: skip
+        cur.execute(f"SELECT object, lost, ok {RESULTS} ORDER BY id")
+        # after the first sync's two rows: the state after the second read, not before it
+        assert cur.fetchall()[2:] == [("contacts", 0, True), ("deals", 0, True)]
 
 
 def test_a_second_sync_at_once_refuses_and_the_first_finishes(
@@ -565,14 +560,17 @@ def test_a_second_sync_at_once_refuses_and_the_first_finishes(
         cur.execute("SELECT count(*) FROM raw._dlt_loads")
         # two loads: changes, then links (a first sync has deals to link)
         assert cur.fetchone() == (2,)
-        cur.execute("SELECT object, ok, error FROM meta.sync_runs ORDER BY id")
+        cur.execute(
+            "SELECT object, ok, error FROM meta.sync_runs WHERE error IS DISTINCT FROM 'started'"
+            " ORDER BY id"
+        )
         assert cur.fetchall() == [
             (sync.REFUSED, False, "SyncAlreadyRunning"), ("contacts", True, None),
-            ("deals", True, None),
+            ("deals", True, None), ("views", True, None),
         ]  # fmt: skip
 
 
-def test_a_failed_second_read_is_a_failure_before_the_check(
+def test_a_failed_second_read_is_a_failure_of_the_source(
     conn: Any, state: HubSpotState, config: Config, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     run(config)
@@ -589,7 +587,7 @@ def test_a_failed_second_read_is_a_failure_before_the_check(
     with pytest.raises(RuntimeError):
         run(config, at_ms=SYNC_MS + 3_600_000)
     with conn.cursor() as cur:
-        cur.execute("SELECT object, error FROM meta.sync_runs ORDER BY id DESC LIMIT 2")
+        cur.execute(f"SELECT object, error {RESULTS} ORDER BY id DESC LIMIT 2")
         assert sorted(cur.fetchall()) == [("contacts", "RuntimeError"), ("deals", "RuntimeError")]
 
 
@@ -654,7 +652,7 @@ def test_a_connector_failure_is_recorded_for_that_connector_only(
     with pytest.raises(RuntimeError, match="other source unreachable"):
         sync.run(both, now_ms=SYNC_MS, hub=client(config))
     with conn.cursor() as cur:
-        cur.execute("SELECT source, object, ok, error FROM meta.sync_runs ORDER BY id")
+        cur.execute(f"SELECT source, object, ok, error {RESULTS} ORDER BY id")
         assert cur.fetchall() == [
             ("other", "things", False, "RuntimeError"),
             ("hubspot", "contacts", True, None),
@@ -722,7 +720,8 @@ def test_the_command_reads_the_folder_and_its_env_file(
     lines = status.stdout.splitlines()
     assert [line.split(":")[0] for line in lines[:2]] == ["hubspot contacts", "hubspot deals"]
     assert all(line.endswith(": ok") for line in lines[:2])
-    assert lines[-1].startswith("Not stored: a failure while rebuilding the views")
+    assert len(lines) == 3 and lines[2].startswith("views and questions: latest sync ")
+    assert lines[2].endswith(": ok")
 
 
 def test_an_added_field_reaches_existing_rows(
@@ -750,6 +749,25 @@ def test_a_field_hubspot_lacks_is_named_when_no_record_changed(
         run(config, at_ms=SYNC_MS + 3_600_000)
 
 
+@pytest.mark.parametrize("field", ["phone", "email", "dealname", "pipeline", "createdate"])
+def test_a_field_the_core_reads_cannot_be_left_out(
+    conn: Any, config: Config, tmp_path: Path, field: str
+) -> None:
+    # On a database that has it, it would stay as it was, or empty for new rows, without a word.
+    from seamjoin.config import ConfigError
+
+    run(config)
+    folder = deployment_with(tmp_path)
+    toml = folder / "seamjoin.toml"
+    kept = [li for li in toml.read_text().splitlines() if not li.startswith(f"{field} = ")]
+    toml.write_text("\n".join(kept))
+    without = demo_config(DB_URL, TOKEN, config.env["SEAMJOIN_HUBSPOT_BASE_URL"],
+                          str(config.pipelines_dir), folder)  # fmt: skip
+    with pytest.raises(ConfigError, match=rf"^seamjoin.toml: \[hubspot\.\w+\] .*{field}") as e:
+        run(without, at_ms=SYNC_MS + 3_600_000)
+    assert "\n" not in str(e.value)
+
+
 def test_a_configuration_error_writes_nothing_to_meta(conn: Any, config: Config) -> None:
     from dataclasses import replace
 
@@ -759,7 +777,7 @@ def test_a_configuration_error_writes_nothing_to_meta(conn: Any, config: Config)
     with conn.cursor() as cur:
         cur.execute("SELECT count(*) FROM meta.sync_runs")
         before = cur.fetchone()
-    conn.commit()  # an open read would block a failure record's ALTER TABLE: a hang, not a red
+    conn.commit()
     no_token = {k: v for k, v in config.env.items() if k != "SEAMJOIN_HUBSPOT_TOKEN"}
     with pytest.raises(ConfigError, match="^missing setting: SEAMJOIN_HUBSPOT_TOKEN$"):
         sync.run(replace(config, env=no_token), now_ms=SYNC_MS + 3_600_000)
@@ -1046,7 +1064,7 @@ def test_an_answer_it_does_not_understand_stops_the_sync_and_stores_no_links(
     with conn.cursor() as cur:
         cur.execute("SELECT count(*) FROM raw.hubspot_deal_contacts")
         assert cur.fetchone() == (0,)  # nothing partial: the batch is stored whole or not at all
-        cur.execute("SELECT error FROM meta.sync_runs ORDER BY id DESC LIMIT 1")
+        cur.execute(f"SELECT error {RESULTS} ORDER BY id DESC LIMIT 1")
         assert cur.fetchone() == ("PipelineStepFailed",)
     conn.commit()
     state.rewrite_associations = None  # the next sync reads them
@@ -1113,7 +1131,7 @@ def test_a_rejected_link_answer_in_a_later_sync_keeps_the_old_rows_and_the_next_
     assert "carries paging" in chain(caught.value)
     assert deal_links(conn) == FIRST_LINKS  # the old rows stay
     with conn.cursor() as cur:
-        cur.execute("SELECT object, ok, error FROM meta.sync_runs ORDER BY id DESC LIMIT 2")
+        cur.execute(f"SELECT object, ok, error {RESULTS} ORDER BY id DESC LIMIT 2")
         assert sorted(cur.fetchall()) == [
             ("contacts", False, "PipelineStepFailed"), ("deals", False, "PipelineStepFailed"),
         ]  # fmt: skip

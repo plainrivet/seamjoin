@@ -16,7 +16,10 @@ import seamjoin
 from seamjoin import questions
 from seamjoin.config import ConfigError, read_settings
 
-SETTINGS = {"hubspot": {"deals": {}, "contacts": {}}, "postgres": {"visits": {}}}
+SETTINGS = {
+    "hubspot": {"deals": {}, "contacts": {}, "stage_groups": {}},
+    "postgres": {"url_env": "X", "visits": {}, "visits2": {}},
+}
 
 SQL = """\
 -- A comment before the marker.
@@ -89,6 +92,12 @@ def test_a_good_pair_loads(tmp_path: Path) -> None:
     assert q.select.startswith("SELECT deal_id") and not q.select.endswith(";")
 
 
+def test_a_table_with_a_digit_in_its_name_is_a_source(tmp_path: Path) -> None:
+    toml = swap('source = "hubspot"\nobject = "deals"', 'source = "postgres"\nobject = "visits2"')
+    (q,) = questions.load(folder(tmp_path, toml=toml), SETTINGS)
+    assert q.spec.sources[0].object == "visits2"
+
+
 def test_the_demo_questions_load_and_no_folder_is_no_question(tmp_path: Path) -> None:
     assert [q.name for q in questions.load(DEMO, read_settings(DEMO))] == [
         "missed_visits", "repair_then_deal", "repeat_repairs", "stale_deals", "stuck_deals",
@@ -115,7 +124,22 @@ BAD_TOML = {
     "a boolean as a number": (swap("max = 3650", "max = true"), "parameters.days.max: Input should be a valid integer"),
     "a parameter that is not words": (swap("[parameters.days]", "[parameters.Days]"), "String should match"),
     "an answer name taken": (swap("[parameters.days]", "[parameters.warning]"), "two answer names share a name"),
-    "a source seamjoin.toml lacks": (swap('object = "deals"', 'object = "notes"'), r"seamjoin.toml has no \[hubspot.notes\]"),
+    "a source seamjoin.toml lacks": (
+        swap('object = "deals"', 'object = "notes"'),
+        "seamjoin.toml configures no object hubspot.notes",
+    ),
+    "a section that is no object": (
+        swap('object = "deals"', 'object = "stage_groups"'),
+        "configures no object hubspot.stage_groups",
+    ),
+    "a setting that is no object": (
+        swap('source = "hubspot"\nobject = "deals"', 'source = "postgres"\nobject = "url_env"'),
+        "configures no object postgres.url_env",
+    ),
+    "a source that is not configured": (
+        swap('source = "hubspot"', 'source = "other"'),
+        "configures no object other.deals",
+    ),
     "an unknown field type": (swap('name = "deal_id"\ntype = "text"', 'name = "deal_id"\ntype = "date"'), "type: Input should be"),
     "client text on a number": (swap('name = "deal_id"\ntype = "text"', 'name = "deal_id"\ntype = "integer"\nclient_text = true'), "client_text is for text"),
     "a field twice": (TOML.replace("[[output.groups]]", '[[output.fields]]\nname = "deal_id"\ntype = "text"\n\n[[output.groups]]'), "two fields share a name"),

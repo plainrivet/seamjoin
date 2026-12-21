@@ -10,11 +10,12 @@ file stops it with one line naming the file. The tools read only the views of `b
 connection sets its own statement_timeout and read-only mode, so a role default someone changed
 does not lift them. The session's time zone is the deployment's `timezone` (seamjoin.toml, required): days in a question are days of that clock.
 
-The engine, not the question file, adds to every answer "data as of" (the earliest of the latest
-syncs that finished their check, over the question's sources) and a warning as its first field
-when the latest sync of any of the sources failed (before its check, or reading links after it),
-its check found lost records, or the source returned an empty list; the warning names the source
-when the question has several. A source that has never finished a sync is a refusal.
+The engine, not the question file, adds to every answer "data as of" (over the question's sources,
+the earliest time of a sync that read the whole source) and a warning as its first field when a
+sync has started and not finished, the latest sync of any of the sources failed or could not
+rebuild the views or check the questions, the last check found lost records, or the source
+returned an empty list (the state is kept by seamjoin.meta); the warning names the source when the
+question has several. A source that has never finished a sync is a refusal.
 The tool `describe` lists the questions of the folder (name, the description's first paragraph,
 parameters with bounds, sources) and each source's data time and warning; a source that has never
 finished a sync is shown so, and before the first sync (no views yet) all are. The answer
@@ -47,6 +48,7 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field, create_model
 
 from seamjoin.config import ConfigError, add_env_file, folder, read_settings, timezone
+from seamjoin.meta import OWN, STARTED, VIEWS
 from seamjoin.questions import DESCRIBE, Column, Question, Source, load
 
 NO_SYNC = "No sync has finished yet, so there is no data. Run the sync first."
@@ -82,8 +84,8 @@ def clean(text: str | None) -> str | None:
     are dropped; combining marks are kept up to MAX_MARKS per letter; whitespace collapses; the
     text is cut to TEXT_LIMIT code points (not graphemes: an emoji at the cut may split). Dropping
     joiners splits joined emoji. This removes what a person cannot see; it does not detect
-    instructions written in plain words - no filter can; an eval is to measure how the
-    model treats them."""
+    instructions written in plain words - no filter can; the evals measure how the model
+    treats them (examples/demo/evals)."""
     if text is None:
         return None
     kept: list[str] = []
@@ -133,13 +135,15 @@ def connect(zone: str = "UTC") -> Any:
         connect_timeout=5,
         options=(
             f"-c statement_timeout={STATEMENT_TIMEOUT} -c default_transaction_read_only=on"
-            # one snapshot for the freshness query and the SELECT: no row newer than data_as_of
+            # one snapshot for the freshness query and the SELECT: rows of a sync that has not
+            # finished, which may be newer than data_as_of, come only with its warning
             r" -c default_transaction_isolation=repeatable\ read"
             f" -c timezone={zone}"  # days are whole days of this zone's clock, daylight saving too
         ),
     )
 
 
+VIEWS_KEY = (OWN, VIEWS)
 FRESHNESS = (
     "SELECT source, object, as_of, lost, refused_empty_source, error FROM business.freshness"
     " WHERE (source, object) IN %s"
@@ -292,9 +296,10 @@ def _audited[T: BaseModel](
 
 
 def _fresh(cur: Any, sources: Sequence[Source]) -> dict[tuple[str, str], tuple[Any, ...]] | None:
-    """The freshness row of each source and object that has one; None before the views exist."""
+    """The freshness row of the views and of each source and object that has one (a database from
+    before the views had one: none until its next sync); None before the views exist."""
     try:
-        cur.execute(FRESHNESS, (tuple((s.source, s.object) for s in sources),))
+        cur.execute(FRESHNESS, ((VIEWS_KEY, *((s.source, s.object) for s in sources)),))
     except psycopg2.errors.UndefinedTable:  # the layers come with the first good sync
         return None
     return {(r[0], r[1]): r[2:] for r in cur.fetchall()}
@@ -467,35 +472,51 @@ def _same_columns(q: Question, columns: list[str]) -> None:
             )
 
 
+UNFINISHED = (
+    "A sync has started and not finished: it is still running or was stopped. Changes after the "
+    "data time may be missing or only partly in the copy, and edits to the deployment's files may "
+    "not be in effect."
+)
+
+
 def _warnings(
     sources: Sequence[Source], fresh: dict[tuple[str, str], tuple[Any, ...]]
 ) -> str | None:
-    found = []
+    views = fresh[VIEWS_KEY][3] if VIEWS_KEY in fresh else None
+    unfinished = STARTED in (views, *(fresh[(s.source, s.object)][3] for s in sources))
+    found = [UNFINISHED] if unfinished else []
     for s in sources:
         _, lost, refused, error = fresh[(s.source, s.object)]
-        text = _warning(s, lost, refused, error)
+        text = _warning(s, lost, refused, None if error == STARTED else error)
         if text:
             found.append(f"{_called([s])}: {text}" if len(sources) > 1 else text)
+    if views and views != STARTED:
+        found.append(
+            f"The last sync could not rebuild the views or check the questions ({views}). This "
+            "answer may follow older definitions than its description."
+        )
     return " ".join(found) or None
 
 
 def _warning(s: Source, lost: int, refused: bool, error: str | None) -> str | None:
+    """`lost` and `refused` are of the last finished check, also when a later sync failed."""
+    found = []
     if error:
-        return (
-            f"The last sync failed ({error}) before checking the copy. Changes after the data "
-            "time may be missing or only partly loaded."
+        found.append(
+            f"The last sync failed ({error}). Changes after the data time may be missing or only "
+            "partly in the copy."
         )
     if refused:
-        return (
-            f"At the last sync {s.name} listed no {s.object} at all, so deletions were not "
-            f"applied. Check the {s.name} connection; this answer may be out of date."
+        found.append(
+            f"At the last finished check {s.name} listed no {s.object} at all, so deletions were "
+            f"not applied. Check the {s.name} connection; this answer may be out of date."
         )
     if lost:
-        return (
-            f"The last sync check found {lost} {s.name} {s.noun}(s) missing from or outdated in "
-            "the copy. This answer may be incomplete."
+        found.append(
+            f"The last finished check found {lost} {s.name} {s.noun}(s) missing from or outdated "
+            "in the copy. This answer may be incomplete."
         )
-    return None
+    return " ".join(found) or None
 
 
 def main() -> None:

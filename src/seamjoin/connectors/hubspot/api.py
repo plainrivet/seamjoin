@@ -45,6 +45,11 @@ SEARCH_INTERVAL_S = 0.2  # 5 searches per second per account
 HUBSPOT_API = "https://api.hubapi.com"
 OBJECTS = ("contacts", "deals")
 LAST_MODIFIED = {"contacts": "lastmodifieddate", "deals": "hs_lastmodifieddate"}
+# The fields core.sql reads (a test compares): the deployment may add others, not leave these out.
+CORE_FIELDS = {
+    "contacts": ("firstname", "lastname", "email", "phone", "createdate"),
+    "deals": ("dealname", "dealstage", "pipeline", "hubspot_owner_id", "createdate"),
+}
 TYPES = ("text", "time")  # a field's type in seamjoin.toml
 GROUP_NAME = re.compile(r"[a-z]+(_[a-z]+)*")  # a group's name in [hubspot.stage_groups]
 
@@ -189,7 +194,6 @@ class HubSpot:
                 "id": o["id"],
                 "first_name": o.get("firstName"),
                 "last_name": o.get("lastName"),
-                "email": o.get("email"),
             }
 
     def stages(self) -> Iterator[dict[str, Any]]:
@@ -247,7 +251,8 @@ def settings(config: Config) -> tuple[dict[str, dict[str, str]], str, str, dict[
 
 def fields(section: dict[str, Any]) -> dict[str, dict[str, str]]:
     """Per object, the fields seamjoin.toml asks for, each `text` or `time`, in its order. The
-    last-modified field must be one: the incremental read and reconciliation go by it."""
+    last-modified field must be one: the incremental read and reconciliation go by it. So must
+    CORE_FIELDS: a field left out of the list stays empty in raw, and matching finds nobody."""
     out = {}
     for object_type in OBJECTS:
         got = section.get(object_type)
@@ -263,6 +268,12 @@ def fields(section: dict[str, Any]) -> dict[str, dict[str, str]]:
             raise ConfigError(
                 f"seamjoin.toml: hubspot {object_type} needs field {LAST_MODIFIED[object_type]}"
                 ' = "time"'
+            )
+        lacking = [f for f in CORE_FIELDS[object_type] if f not in got]
+        if lacking:
+            raise ConfigError(
+                f"seamjoin.toml: [hubspot.{object_type}] must also list {', '.join(lacking)}:"
+                " seamjoin's own views read it"
             )
         out[object_type] = dict(got)
     return out

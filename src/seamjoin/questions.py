@@ -25,9 +25,13 @@ A view part edited in a file is applied at the next sync only: until then the to
 the old views, or, if the SELECT needs one that is not built yet, says to run the sync. A file
 may not replace or drop a view that was built before it (the sync refuses, naming file and view).
 Limits: a parameter is a bound integer, so where a column name or an ORDER BY position stands it
-is a constant that nothing here detects; the author of a file is trusted, the MCP role's rights
-(business only, read-only) are what bound a file. The sync refuses a SELECT that names a table or
-view outside `business`; a file edited after the sync is caught only by the check at each call.
+is a constant that nothing here detects. The sync refuses a SELECT that names a table or view
+outside `business`; a file edited after the sync is caught only by the check at each call.
+
+Whoever writes the folder's files is trusted like an administrator of seamjoin's database: their
+views, and the sync's check of their SELECT, run with the sync role, which may read and change
+everything of seamjoin's. The checks here catch mistakes, not intent; the read-only role bounds
+only what the server runs for the model.
 """
 
 import keyword
@@ -48,6 +52,7 @@ from pydantic import (
 )
 
 from seamjoin.config import ConfigError
+from seamjoin.connectors import configured
 
 DIR, MARKER, AS_OF = "questions", "-- answer", "as_of"
 DESCRIBE = "describe"  # the server's own tool: no question file may take the name
@@ -77,7 +82,7 @@ class Param(_Strict):
 
 class Source(_Strict):
     source: Word
-    object: Word
+    object: str  # one of the connector's own names
     name: Text  # how a warning calls the source: "HubSpot"
     noun: Text  # one record of the object: "deal"
 
@@ -118,11 +123,11 @@ class Spec(_Strict):
 
     @model_validator(mode="after")
     def _across(self, info: ValidationInfo) -> "Spec":
-        settings: dict[str, Any] = (info.context or {}).get("settings", {})
+        known: set[tuple[str, str]] = (info.context or {}).get("objects", set())
         pairs = [(s.source, s.object) for s in self.sources]
         for source, obj in pairs:
-            if obj not in (settings.get(source) or {}):
-                raise ValueError(f"seamjoin.toml has no [{source}.{obj}]")
+            if (source, obj) not in known:
+                raise ValueError(f"seamjoin.toml configures no object {source}.{obj}")
         for name in self.parameters:
             if keyword.iskeyword(name):  # the tool's function takes it as an argument name
                 raise ValueError(f"parameter {name!r} is a Python keyword: pick another name")
@@ -162,7 +167,10 @@ def load(deployment: Path, settings: dict[str, Any]) -> list[Question]:
         if folder.is_dir()
         else set()
     )
-    found = [_question(folder, name, settings) for name in sorted(names)]
+    if not names:
+        return []
+    objects = {(c.NAME, obj) for c in configured(settings) for obj in c.objects(settings)}
+    found = [_question(folder, name, objects) for name in sorted(names)]
     called: dict[tuple[str, ...], str] = {}
     for q in found:  # one source has one name in every warning, in `describe`, in the introduction
         for s in q.spec.sources:
@@ -175,7 +183,7 @@ def load(deployment: Path, settings: dict[str, Any]) -> list[Question]:
     return found
 
 
-def _question(folder: Path, name: str, settings: dict[str, Any]) -> Question:
+def _question(folder: Path, name: str, objects: set[tuple[str, str]]) -> Question:
     sql_path, toml_path = (folder / f"{name}{s}" for s in (".sql", ".toml"))
     for path, other in ((sql_path, toml_path), (toml_path, sql_path)):
         if not path.is_file():
@@ -187,7 +195,7 @@ def _question(folder: Path, name: str, settings: dict[str, Any]) -> Question:
         raise ConfigError(f"{here}.toml: the name {DESCRIBE} is the tool that lists the questions")
     try:
         spec = Spec.model_validate(
-            tomllib.loads(toml_path.read_text()), context={"settings": settings}
+            tomllib.loads(toml_path.read_text()), context={"objects": objects}
         )
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"{here}.toml: {e}") from None

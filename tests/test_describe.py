@@ -199,7 +199,7 @@ def test_each_problem_of_each_source_is_its_warning(
     name, noun = ("HubSpot", "deal") if source == "hubspot" else ("Bookings", "visit")
     text = got[source]["warning"]
     expected = {
-        "failed": "The last sync failed (RuntimeError) before checking the copy",
+        "failed": "The last sync failed (RuntimeError). Changes after the data time",
         "lost": f"found 2 {name} {noun}(s) missing from or outdated",
         "empty": f"{name} listed no {OBJECT[source]} at all",
     }[problem]

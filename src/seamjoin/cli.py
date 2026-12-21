@@ -9,6 +9,7 @@ from typing import Any
 import psycopg2  # type: ignore[import-untyped]
 
 from seamjoin.config import FOLDER, ConfigError, add_env_file, load
+from seamjoin.meta import LATEST, OWN, REFUSED, STARTED, VIEWS
 from seamjoin.sync import SyncAlreadyRunning
 
 HELP = f"""\
@@ -20,28 +21,16 @@ Exit codes: 0 done and every check ok; 1 a check not ok, the database cannot be 
 other failure (printed as a traceback); 2 configuration or usage error (argparse uses 2 too);
 3 another sync is running."""
 
-# The same rows as the view business.freshness (layers/business.sql), read from meta directly:
-# status must work before the first layer build. A change to one belongs in the other.
-LATEST = """
-SELECT DISTINCT ON (r.source, r.object) r.source, r.object,
-       (SELECT max(c.as_of) FROM meta.sync_runs c
-        WHERE (c.source, c.object) = (r.source, r.object) AND c.error IS NULL),
-       r.finished_at, r.ok, r.lost, r.refused_empty_source, r.error
-FROM meta.sync_runs r WHERE r.object <> 'sync'
-ORDER BY r.source, r.object, r.id DESC
-"""
-REFUSAL = "SELECT finished_at FROM meta.sync_runs WHERE object = 'sync' ORDER BY id DESC LIMIT 1"
-NOT_STORED = (
-    "Not stored: a failure while rebuilding the views or checking the questions leaves only the "
-    "sync's exit code and its log. Also: a failure while reading deal-contact links is shown as failed, but the data-as-of "
-    "time shown is that of the last check, which does not cover the links."
+REFUSAL = (
+    f"SELECT finished_at FROM meta.sync_runs WHERE object = '{REFUSED}' ORDER BY id DESC LIMIT 1"
 )
 
 
 def status(db_url: str) -> int:
     """Per source and object: data as of the last finished check and the latest sync's outcome;
-    then the latest sync refused because another was running. 0 when every latest outcome is
-    ok, 1 otherwise or when no sync has run."""
+    the same outcome for the views; then the latest sync refused because another was running. 0
+    when every latest outcome is ok, 1 otherwise (also while a sync runs) or when none has run.
+    Reads meta, not business.freshness, which the first good sync builds."""
     with closing(psycopg2.connect(db_url, connect_timeout=5)) as conn, conn.cursor() as cur:
         cur.execute("SELECT to_regclass('meta.sync_runs') IS NOT NULL")
         if not cur.fetchone()[0]:
@@ -55,16 +44,22 @@ def status(db_url: str) -> int:
         outcome = (
             "ok"
             if ok
+            else "started, not finished (still running, or stopped)"
+            if error == STARTED
             else f"failed ({error})"
             if error
             else "source listed nothing; deletions not applied"
             if empty
             else f"{lost} record(s) lost"
         )
-        print(f"{source} {obj}: data as of {as_of or 'never'}; latest sync {finished}: {outcome}")
+        what = (
+            "views and questions:"
+            if (source, obj) == (OWN, VIEWS)
+            else f"{source} {obj}: data as of {as_of or 'never'};"
+        )
+        print(f"{what} latest sync {finished}: {outcome}")
     if refused:
         print(f"Latest refused sync (another was running): {refused[0]}")
-    print(NOT_STORED)
     return 0 if latest and all(row[4] for row in latest) else 1
 
 

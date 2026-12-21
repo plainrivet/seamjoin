@@ -2,7 +2,7 @@
 -- a record deleted from raw by reconciliation is gone from every layer at once.
 
 CREATE VIEW core.managers AS
-SELECT id AS manager_id, first_name, last_name, email
+SELECT id AS manager_id, first_name, last_name
 FROM raw.hubspot_owners;
 
 CREATE VIEW core.people AS

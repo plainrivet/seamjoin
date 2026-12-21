@@ -24,8 +24,8 @@ __all__ = [
 NAME = "hubspot"
 
 
-def objects(config: Config) -> tuple[str, ...]:
-    """The objects its meta rows are about: fixed for HubSpot."""
+def objects(settings: Mapping[str, Any]) -> tuple[str, ...]:
+    """Fixed for HubSpot."""
     return OBJECTS
 
 
@@ -58,9 +58,7 @@ def sync(
         load(reread(hub, since, upper_ms))
         runs = reconcile(hub, conn, upper_ms)
     # Links last, for the deals the last check left in raw: a deal it deleted is not asked for,
-    # a deal the second read brought in is. A failure here comes after the checks wrote their ok
-    # rows: sync.run then records failure rows (ok false, the error), but the data-as-of time
-    # business.freshness shows comes from the ok rows, so for the links it is overstated.
+    # a deal the second read brought in is.
     pending = deals_to_link(conn)
     if pending:
         load([deal_links(hub, pending)])

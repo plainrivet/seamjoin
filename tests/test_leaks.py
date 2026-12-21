@@ -450,6 +450,44 @@ def test_no_booking_canary_leaves_through_logs_errors_audit_or_answers(
     assert len(text) > 1000 and "repair_then_deal" in shown
 
 
+# Everything the MCP role can read of the demo. A new view or column goes out to whoever has that
+# role: it is added here by hand, after asking whether it holds personal data.
+READABLE = {
+    "freshness": "source object as_of finished_at ok lost refused_empty_source error",
+    "missed_visit_clients": "visit_id starts_at status match contacts",
+    "missed_visit_open_deals": "person_id created_at",
+    "open_deals": "deal_id deal_name stage_label manager_id manager_name last_changed_at",
+    "repair_first_deals": "person_id deal_id deal_name created_at manager_id manager_name",
+    "repair_first_visits": (
+        "visit_id starts_at type client_name client_id match contacts phone_last_four"
+    ),
+    "repeat_repair_deals": "person_id created_at",
+    "repeat_repair_duplicates": "person_id duplicates",
+    "repeat_repair_visits": (
+        "visit_id starts_at client_name client_id match contacts phone_last_four"
+    ),
+    "stuck_deal_contacts": (
+        "deal_id deal_name stage_label created_at manager_id manager_name person_id"
+    ),
+    "stuck_deal_visits": (
+        "visit_id starts_at type status client_name state contacts phone_last_four"
+    ),
+}
+
+
+def test_business_holds_only_the_listed_views_and_columns(
+    both_sources: tuple[Config, Any, Any, list[dict[str, Any]]],
+) -> None:
+    sync_at(both_sources[0])
+    with closing(psycopg2.connect(url(MCP, MCP_PW))) as conn, conn.cursor() as cur:
+        cur.execute(  # pg_attribute: also materialized views, which information_schema leaves out
+            "SELECT c.relname, string_agg(a.attname, ' ' ORDER BY a.attnum) FROM pg_class c"
+            " JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 AND NOT a.attisdropped"
+            " WHERE c.relnamespace = 'business'::regnamespace GROUP BY 1"
+        )
+        assert dict(cur.fetchall()) == READABLE
+
+
 def test_no_refusal_by_postgres_quotes_a_row(
     both_sources: tuple[Config, Any, Any, list[dict[str, Any]]],
 ) -> None:

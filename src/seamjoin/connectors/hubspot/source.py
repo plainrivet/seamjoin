@@ -136,13 +136,14 @@ def drop_orphan_links(conn: Any) -> None:
 
 
 def resources(hub: HubSpot, upper_ms: int) -> list[DltResource]:
-    """`upper_ms` is fixed for the whole sync; the cursor moves to it only after a good load."""
+    """`upper_ms` is fixed for the whole sync; the cursor moves to it only after a good load.
+    Owners replace the table, so e-mails an earlier version stored there go with the next sync."""
     owners = dlt.resource(
         with_table(hub.owners()),
         name="hubspot_owners",
         primary_key="id",
         write_disposition="replace",
-        columns=columns({"id": "text", "first_name": "text", "last_name": "text", "email": "text"}),
+        columns=columns({"id": "text", "first_name": "text", "last_name": "text"}),
     )
     stages = dlt.resource(
         stages_or_stop(hub.stages()),  # never empty: no table to create ahead

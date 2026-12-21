@@ -31,7 +31,7 @@ from deployment import hubspot_only
 from dlt.common.normalizers.naming.snake_case import NamingConvention
 from dlt.pipeline.state_sync import decompress_state
 from psycopg2 import sql
-from testdb import ADMIN_URL, MAINTENANCE_URL
+from testdb import ADMIN_URL, HELD, MAINTENANCE_URL
 
 from seamjoin import sync
 from seamjoin.config import Config, ConfigError, load
@@ -65,13 +65,9 @@ key = "id"
 changed = "changed_at"
 columns = {columns}
 """
-# business.sql reads core.deals and core.managers, so a deployment with no HubSpot defines them
 TRANSLATE = """
-CREATE VIEW core.managers AS
-SELECT NULL::text AS manager_id, NULL::text AS first_name, NULL::text AS last_name WHERE false;
-CREATE VIEW core.deals AS
-SELECT id::text AS deal_id, client_name AS name, status AS stage_label, NULL::text AS manager_id,
-       changed_at AS last_changed_at, status <> 'done' AS is_open
+CREATE VIEW core.visits AS
+SELECT id::text AS visit_id, client_name, status, status <> 'done' AS is_open
 FROM raw.postgres_visits;
 """
 # With both sources the matching of people is built, and it reads core.visits: a deployment must
@@ -215,10 +211,12 @@ def difference(conn: Any, src: Any, columns: str = COLUMNS) -> int:
 
 
 def meta(conn: Any) -> list[tuple[Any, ...]]:
+    """The results of the source's syncs, without the marks of their start (test_state.py)."""
     return rows(
         conn,
         "SELECT source, object, ok, source_count, raw_count, deleted, lost, lost_ids,"
-        " refused_empty_source, error FROM meta.sync_runs ORDER BY id",
+        " refused_empty_source, error FROM meta.sync_runs"
+        " WHERE source <> 'seamjoin' AND error IS DISTINCT FROM 'started' ORDER BY id",
     )
 
 
@@ -253,7 +251,7 @@ def test_first_sync_copies_everything_with_microseconds(
     ]
     assert meta(conn) == [("postgres", "visits", True, 3, 3, 0, 0, [], False, None)]
     # the layers were built from the deployment's translation of the table
-    assert rows(conn, "SELECT deal_id, name FROM core.deals ORDER BY deal_id") == [
+    assert rows(conn, "SELECT visit_id, client_name FROM core.visits ORDER BY visit_id") == [
         ("1", "client 1"), ("2", "client 2"), ("3", "client 3"),
     ]  # fmt: skip
 
@@ -448,9 +446,7 @@ def test_a_late_commit_with_an_older_time_is_found_and_read(
     spy = Spy()
     runs = run(config, spy, at_ms=LATER_MS + 1)
     assert [(r.ok, r.lost_ids) for r in runs] == [(True, ())]  # the last check, after the read
-    first, second = meta(conn)[-2:]
-    assert first[2:9] == (False, 7, 6, 0, 1, ["100"], False)  # found lost by the first check
-    assert second[2:9] == (True, 7, 7, 0, 0, [], False)
+    assert meta(conn)[-1][2:9] == (True, 7, 7, 0, 0, [], False)
     # the second read starts at the lost row's time rounded down to the millisecond, any key
     assert spy.starts == [at(6, 123456), at(2)]
     assert difference(conn, src) == 0
@@ -464,10 +460,9 @@ def test_a_stale_row_is_found_by_one_microsecond(conn: Any, src: Any, config: Co
         "UPDATE visits SET client_name = 'renamed', changed_at = changed_at + interval"
         " '1 microsecond' WHERE id = 3 RETURNING id",
     )
-    runs = run(config, at_ms=LATER_MS)
-    assert all(r.ok for r in runs)
-    first = meta(conn)[-2]
-    assert first[2:9] == (False, 5, 5, 0, 1, ["3"], False)
+    spy = Spy()
+    assert all(r.ok for r in run(config, spy, at_ms=LATER_MS))
+    assert spy.starts[1:] == [at(3, 123000)]  # the first check found it: read again from there
     assert raw_rows(conn, "id, client_name, changed_at")[2] == (3, "renamed", at(3, 123457))
     assert difference(conn, src) == 0
 
@@ -499,6 +494,29 @@ def test_a_full_sync_into_an_empty_raw_restores_the_same_rows(
     assert all(r.ok for r in runs)
     assert raw_rows(conn) == before
     assert difference(conn, src) == 0
+
+
+def test_no_transaction_is_open_while_the_source_is_read(
+    conn: Any, src: Any, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # What it held would keep other readers waiting as long as the source takes to answer.
+    src.cursor().execute("CREATE TABLE visits2 (LIKE visits INCLUDING ALL)")
+    fill(src, 3)
+    toml = visits_toml() + visits_toml().split("\n\n", 1)[1].replace("visits", "visits2")
+    config = deployment(tmp_path, toml, TRANSLATE)
+    run(config)
+    src.cursor().execute("DELETE FROM visits WHERE id = 1")  # the check deletes from raw
+    seen = []
+    real = {"rows": Source.rows, "ids": Source.ids}
+    for name, method in real.items():
+
+        def looking(self: Source, *args: Any, name: str = name, method: Any = method) -> Any:
+            seen.append((args[0].name, rows(conn, HELD)))
+            return method(self, *args)
+
+        monkeypatch.setattr(Source, name, looking)
+    run(config, at_ms=LATER_MS)
+    assert seen == [(name, []) for name in ("visits", "visits2") * 2]
 
 
 def test_an_empty_table_still_gives_a_raw_table_and_a_sync(
@@ -572,15 +590,8 @@ def test_reserved_words_as_names_are_quoted(conn: Any, src: Any, tmp_path: Path)
         '[postgres]\nurl_env = "SEAMJOIN_SOURCE_URL"\n[postgres.order]\nkey = "id"\n'
         'changed = "end"\ncolumns = ["group"]\n'
     )
-    translate = """
-CREATE VIEW core.managers AS
-SELECT NULL::text AS manager_id, NULL::text AS first_name, NULL::text AS last_name WHERE false;
-CREATE VIEW core.deals AS
-SELECT id::text AS deal_id, "group" AS name, NULL::text AS stage_label, NULL::text AS manager_id,
-       "end" AS last_changed_at, true AS is_open
-FROM raw.postgres_order;
-"""
-    config = deployment(tmp_path, toml, translate)  # business.sql reads core.deals and managers
+    translate = 'CREATE VIEW core.orders AS SELECT id, "group", "end" FROM raw.postgres_order;'
+    config = deployment(tmp_path, toml, translate)
     runs = run(config)
     assert [(r.ok, r.object, r.source_count) for r in runs] == [(True, "order", 2)]
     assert rows(conn, 'SELECT id, "group" FROM raw.postgres_order ORDER BY id') == [
@@ -851,9 +862,9 @@ def test_a_time_moved_backwards_is_stale_and_read_again(
         "UPDATE visits SET client_name = 'earlier', changed_at = changed_at - interval '1 hour'"
         " WHERE id = 3 RETURNING id",
     )
-    runs = run(config, at_ms=LATER_MS)
-    assert all(r.ok for r in runs)
-    assert meta(conn)[-2][2:9] == (False, 5, 5, 0, 1, ["3"], False)
+    spy = Spy()
+    assert all(r.ok for r in run(config, spy, at_ms=LATER_MS))
+    assert spy.starts[1:] == [at(3, 123000) - timedelta(hours=1)]  # the first check found it
     assert raw_rows(conn, "id, client_name, changed_at")[2] == (
         3, "earlier", BASE - timedelta(hours=1) + timedelta(seconds=3, microseconds=123456),
     )  # fmt: skip
@@ -1042,7 +1053,7 @@ def test_a_changed_column_type_stops_before_anything_is_extracted(
         run(config, at_ms=LATER_MS + 2)
     forget(conn, config, str(again.value))
     # the deployment's translation no longer compares the column with text
-    plain = TRANSLATE.replace("status <> 'done'", "true").replace("status AS", "NULL::text AS")
+    plain = TRANSLATE.replace("status <> 'done'", "true")
     config = deployment(Path(str(config.deployment)).parent, visits_toml(), plain)
     assert all(r.ok for r in run(config, at_ms=LATER_MS + 3))
     assert raw_rows(conn, "status") == [(1,)] * 5

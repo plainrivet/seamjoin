@@ -1,5 +1,8 @@
 """Connectors and the MCP server do not import each other, and no connector imports another.
 
+The server names no connector itself; seamjoin.questions, which it loads the question files with,
+asks the registry which objects the configured ones have.
+
 Every import is resolved to full module names: `from seamjoin import connectors` counts as
 seamjoin.connectors, relative imports are resolved against the file's package. Imports by name at
 run time (importlib, __import__) are refused outright in both packages: they would hide one.

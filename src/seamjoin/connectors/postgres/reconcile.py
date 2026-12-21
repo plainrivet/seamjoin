@@ -21,7 +21,7 @@ from psycopg2 import sql  # type: ignore[import-untyped]
 
 from seamjoin.connectors.postgres.settings import NAME, Table
 from seamjoin.connectors.postgres.source import Source
-from seamjoin.meta import Run, record
+from seamjoin.meta import Run
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MILLISECOND = timedelta(milliseconds=1)
@@ -51,6 +51,7 @@ def reconcile(source: Source, tables: tuple[Table, ...], conn: Any, as_of_ms: in
                     sql.SQL("DELETE FROM {} WHERE {} = ANY(%s)").format(raw, sql.Identifier(t.key)),
                     (gone,),
                 )
+        conn.commit()  # no transaction stays open while the next list is fetched
         lost = {
             i: mod
             for i, mod in listed.items()
@@ -68,7 +69,5 @@ def reconcile(source: Source, tables: tuple[Table, ...], conn: Any, as_of_ms: in
             refused_empty_source=refused,
             lost_since_ms=None if earliest is None else (earliest - EPOCH) // MILLISECOND,
         )
-        record(conn, run)
         runs.append(run)
-    conn.commit()
     return runs

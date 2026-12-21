@@ -866,7 +866,7 @@ def test_the_demo_folder_with_both_sources_links_people(
         # the build order: translation of the sources, the visits, the matching, the questions' views
         names = list(layers.sql_texts(load_config(env)))
         assert names == [
-            "hubspot", "postgres", "translate/visits.sql", "match", "business",
+            "hubspot", "postgres", "translate/visits.sql", "match", "hubspot/business", "business",
             "questions/missed_visits.sql", "questions/repair_then_deal.sql",
             "questions/repeat_repairs.sql", "questions/stuck_deals.sql",
         ]  # fmt: skip
@@ -942,7 +942,7 @@ def test_a_deployment_with_one_source_builds_no_matching() -> None:
             load_config({"SEAMJOIN_DEPLOYMENT": str(hubspot_only()), "SEAMJOIN_DB_URL": SYNC_URL})
         )
     )
-    assert names == ["hubspot", "business"]
+    assert names == ["hubspot", "hubspot/business", "business"]
 
 
 @pytest.mark.parametrize(

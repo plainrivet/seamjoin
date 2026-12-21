@@ -20,6 +20,7 @@ the first 20 keys of rows a sync found lost, also after the row is deleted.
 """
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
@@ -54,6 +55,12 @@ def _name(value: Any, where: str) -> str:
     return value
 
 
+def objects(settings: Mapping[str, Any]) -> tuple[str, ...]:
+    """The tables of seamjoin.toml, by name; `settings` below checks them."""
+    section = settings[NAME]
+    return tuple(n for n in section if n != "url_env") if isinstance(section, dict) else ()
+
+
 def settings(config: Config) -> tuple[str, tuple[Table, ...]]:
     """The source's URL (from the variable the file names) and its tables; ConfigError names
     what is wrong, and never shows the URL."""
@@ -67,9 +74,8 @@ def settings(config: Config) -> tuple[str, tuple[Table, ...]]:
     if not url:
         raise ConfigError(f"missing setting: {variable.strip()}")
     tables = []
-    for name, got in section.items():
-        if name == "url_env":
-            continue
+    for name in objects(config.settings):
+        got = section[name]
         _name(name, f"the table name [postgres.{name}]")
         if name == REFUSED_TABLE:
             raise ConfigError(

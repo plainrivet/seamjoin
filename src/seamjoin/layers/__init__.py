@@ -3,8 +3,9 @@
 Built in this order: each configured connector's `core.sql`, then the deployment's
 `translate/*.sql` by file name, then `match.sql` (which links people between the sources and
 reads `core.people` and `core.visits`: it is built only for a deployment that configures both
-HubSpot and Postgres, so a deployment with one source builds as before), then `business.sql`, then
-the views of `questions/*.sql` by file name (the part before the marker, see seamjoin.questions).
+HubSpot and Postgres), then each configured connector's `business.sql` if it has one, then
+business.freshness (seamjoin.meta.LATEST), then the views of `questions/*.sql` by
+file name (the part before the marker, see seamjoin.questions).
 Translate files may create views in `core` only, question files in `business` only: any other
 relation or function they create is an error naming it, and so is changing or dropping one built
 before the file, a connector's core view included. Not checked: rights (GRANT) a file gives; the
@@ -32,7 +33,7 @@ import psycopg2  # type: ignore[import-untyped]
 from seamjoin import questions
 from seamjoin.config import Config, ConfigError, Phones, phones, timezone
 from seamjoin.connectors import configured
-from seamjoin.meta import ensure_schema
+from seamjoin.meta import LATEST, ensure_schema
 from seamjoin.pgerrors import reason
 from seamjoin.questions import AS_OF
 
@@ -49,7 +50,10 @@ def sql_texts(config: Config) -> dict[str, str]:
         texts[f"translate/{path.name}"] = path.read_text()
     if (rules := phones(config.settings)) is not None:  # both sources are configured
         texts["match"] = match_sql(rules)
-    texts["business"] = files(__package__).joinpath("business.sql").read_text()
+    for c in configured(config.settings):  # views over one source, for a deployment that has it
+        if (own := files(c).joinpath("business.sql")).is_file():
+            texts[f"{c.NAME}/business"] = own.read_text()
+    texts["business"] = f"CREATE VIEW business.freshness AS {LATEST};"
     for q in questions.load(config.deployment, config.settings):
         if q.views:
             texts[f"questions/{q.name}.sql"] = q.views

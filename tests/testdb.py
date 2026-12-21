@@ -33,3 +33,14 @@ ADMIN_URL = _with_db(SERVER_URL, DB)
 
 def url(role: str, password: str, port: int = PORT) -> str:
     return f"postgresql://{role}:{password}@{HOST}:{port}/{DB}"
+
+
+# Locks that other connections hold on relations of seamjoin's schemas; the mark of a running sync
+# (sync.LOCK) is held on purpose.
+HELD = """
+SELECT l.relation::regclass::text, l.mode FROM pg_locks l
+JOIN pg_class c ON c.oid = l.relation JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE l.database = (SELECT oid FROM pg_database WHERE datname = current_database())
+  AND l.pid <> pg_backend_pid() AND n.nspname IN ('raw', 'raw_staging', 'core', 'business', 'meta')
+  AND l.relation <> 'meta.sync_lock'::regclass
+"""

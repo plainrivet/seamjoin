@@ -7,7 +7,7 @@ Run: seamjoin sync --deployment <folder>   (or python -m seamjoin.sync with SEAM
 import os
 import sys
 import time
-from contextlib import closing
+from contextlib import closing, suppress
 from typing import Any
 
 import dlt
@@ -17,7 +17,7 @@ from dlt.pipeline.exceptions import PipelineStepFailed
 from seamjoin import layers
 from seamjoin.config import Config, ConfigError, add_env_file, load
 from seamjoin.connectors import configured
-from seamjoin.meta import Run, ensure_schema, record
+from seamjoin.meta import OWN, REFUSED, STARTED, VIEWS, Run, ensure_table, record
 from seamjoin.pgerrors import reason
 
 # HubSpot says new and changed records may take "a few moments" to reach search; the upper
@@ -27,7 +27,6 @@ from seamjoin.pgerrors import reason
 # more. If search still lacks it then, it stays reported as lost, not silently.
 SEARCH_LAG_MS = 5 * 60 * 1000
 LOCK = "meta.sync_lock"  # an empty table: its lock marks a running sync
-REFUSED = "sync"  # meta.sync_runs.object of a refused sync's row; business.freshness skips it
 
 
 class SyncFailed(Exception):
@@ -58,46 +57,51 @@ def _run_all(config: Config, now_ms: int | None, clients: dict[str, Any]) -> lis
     options: dict[str, Any] = (
         {"pipelines_dir": config.pipelines_dir} if config.pipelines_dir else {}
     )
+    objects = {c.NAME: c.objects(config.settings) for c in connectors}
     try:
         guard = _lock(config.db_url)  # before dlt: two syncs would share its working folder
     except SyncAlreadyRunning as e:
-        # Kept in meta, out of freshness: the running sync's rows say what raw holds.
-        _record_failure(config, upper_ms, type(e).__name__, {"seamjoin": (REFUSED,)})
+        _record_failure(config, upper_ms, type(e).__name__, {OWN: (REFUSED,)})
         raise
     except Exception as e:
-        _record_failure(
-            config, upper_ms, type(e).__name__, {c.NAME: c.objects(config) for c in connectors}
-        )
+        _record_failure(config, upper_ms, type(e).__name__, objects)
         raise
     runs: list[Run] = []
     failed: Exception | None = None
     try:
+        # Before anything in raw can change; what stays unfinished keeps this mark (see meta).
+        _mark(config, upper_ms, STARTED, {**objects, OWN: (VIEWS,)})
         for connector in connectors:
-            # A connector's failure is recorded as a failed sync for its objects only (before its
-            # check, or, for HubSpot's deal-contact links, after it: see that connector's sync);
-            # the next connector still runs, and the sync then raises the first failure.
+            # A connector's failure is recorded for its objects only; the next connector still
+            # runs, and the sync then raises the first failure.
             try:
                 load = _loader(connector.NAME, config, options)
                 with closing(psycopg2.connect(config.db_url)) as conn:
-                    runs += connector.sync(config, load, conn, upper_ms, clients)
+                    done = connector.sync(config, load, conn, upper_ms, clients)
+                    record(conn, done)
+                runs += done
             except Exception as e:  # noqa: BLE001 - recorded; the first is raised below
                 _record_failure(
-                    config, upper_ms, type(e).__name__, {connector.NAME: connector.objects(config)}
+                    config, upper_ms, type(e).__name__, {connector.NAME: objects[connector.NAME]}
                 )
                 failed = failed or e
-        if failed:
-            raise failed
-        # After every connector, meta already says what raw holds (links aside, see above), and a failed layer rebuild keeps
-        # the old views, which read raw live: such a failure leaves only the exit code (on the
-        # very first sync there are no views yet, and the tool says no sync has finished).
+        # Also after a connector's failure: the other sources' questions follow their files. A
+        # failure here keeps the old views, which read raw live.
         try:
             with closing(psycopg2.connect(config.db_url)) as conn:
                 layers.build(conn, layers.sql_texts(config))
                 layers.check_questions(conn, config)
-        except ConfigError as e:  # the exit code is the same; the operator learns the load is done
-            raise ConfigError(
-                f"the data was loaded, but the views or questions need a fix: {e}"
-            ) from None
+                record(conn, [Run(OWN, VIEWS, upper_ms)])
+        except Exception as e:
+            _record_failure(config, upper_ms, type(e).__name__, {OWN: (VIEWS,)})
+            if not failed:
+                if isinstance(e, ConfigError):  # the exit code is the same; the load is done
+                    raise ConfigError(
+                        f"the data was loaded, but the views or questions need a fix: {e}"
+                    ) from None
+                raise
+        if failed:
+            raise failed
         return runs
     finally:
         guard.close()
@@ -149,7 +153,7 @@ def _lock(db_url: str) -> Any:
             cur.execute(
                 "SET idle_in_transaction_session_timeout = 0"
             )  # held open on purpose; not covered by a test
-            ensure_schema(cur, "meta")
+            ensure_table(cur)
             cur.execute(f"CREATE TABLE IF NOT EXISTS {LOCK} ()")
         guard.commit()
         with guard.cursor() as cur:
@@ -174,31 +178,26 @@ def _delete_loaded_files(pipeline: Any) -> None:
     from raw. Once a load is in Postgres, its files go. A failed package stays:
     dlt needs it to finish the load. `_get_load_storage` is private: pyproject holds dlt to the
     minor version it was tested on, and if it goes, every sync stops here with AttributeError,
-    after the load and before the sync's last check, recorded as a failure before the check
-    (test_leaks reads the folder for personal data)."""
+    after the load, recorded as failed (test_leaks reads the folder for personal data)."""
     for load_id in pipeline.list_completed_load_packages():
         pipeline._get_load_storage().delete_loaded_package(load_id)
+
+
+def _mark(config: Config, upper_ms: int, error: str, objects: dict[str, tuple[str, ...]]) -> None:
+    """One row per object, `objects` being those of each source."""
+    with closing(psycopg2.connect(config.db_url, connect_timeout=5)) as conn:
+        record(
+            conn, [Run(s, o, upper_ms, error=error) for s, names in objects.items() for o in names]
+        )
 
 
 def _record_failure(
     config: Config, upper_ms: int, error: str, objects: dict[str, tuple[str, ...]]
 ) -> None:
-    """raw may already hold rows newer than the last check: say so in meta, so the answers warn.
-    `objects`: per source, the objects to mark. Best effort: when the database itself is down,
-    there is nowhere to write."""
-    try:
-        conn: Any = psycopg2.connect(config.db_url, connect_timeout=5)
-    except psycopg2.Error:
-        return
-    try:
-        for source, names in objects.items():
-            for obj in names:
-                record(conn, Run(source, obj, upper_ms, 0, 0, 0, (), error=error))
-        conn.commit()
-    except psycopg2.Error:
-        conn.rollback()
-    finally:
-        conn.close()
+    """Best effort: when the database itself is down there is nowhere to write, and the mark of
+    the start stands."""
+    with suppress(psycopg2.Error):
+        _mark(config, upper_ms, error, objects)
 
 
 def main() -> int:

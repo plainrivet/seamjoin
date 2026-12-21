@@ -13,7 +13,7 @@
 from typing import Any
 
 from seamjoin.connectors.hubspot.api import LAST_MODIFIED, OBJECTS, HubSpot
-from seamjoin.meta import Run, record
+from seamjoin.meta import Run
 
 
 def reconcile(hub: HubSpot, conn: Any, as_of_ms: int) -> list[Run]:
@@ -28,6 +28,7 @@ def reconcile(hub: HubSpot, conn: Any, as_of_ms: int) -> list[Run]:
             gone = [] if refused else sorted(in_raw.keys() - source.keys())
             if gone:
                 cur.execute(f"DELETE FROM {table} WHERE id = ANY(%s)", (gone,))
+        conn.commit()  # no transaction stays open while the next list is fetched
         lost = {
             i: mod
             for i, mod in source.items()
@@ -44,7 +45,5 @@ def reconcile(hub: HubSpot, conn: Any, as_of_ms: int) -> list[Run]:
             refused_empty_source=refused,
             lost_since_ms=min(lost.values(), default=None),
         )
-        record(conn, run)
         runs.append(run)
-    conn.commit()
     return runs

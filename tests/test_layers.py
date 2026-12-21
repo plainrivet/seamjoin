@@ -23,6 +23,7 @@ from seamjoin import layers, sync
 from seamjoin.config import Config, ConfigError
 from seamjoin.config import load as load_config
 from seamjoin.connectors.hubspot import HubSpot
+from seamjoin.connectors.hubspot.api import CORE_FIELDS, LAST_MODIFIED
 from seamjoin.demo import bookings_db
 from seamjoin.demo.bookings import generate as generate_visits
 from seamjoin.demo.company import OPEN_STAGES, generate
@@ -120,6 +121,23 @@ def test_business_equals_a_reference_query_on_raw(config: Config) -> None:
     assert {r[0] for r in business} == expected
 
 
+def test_the_fields_the_settings_must_list_are_those_the_core_views_read(config: Config) -> None:
+    run(config)
+    read = rows(
+        ADMIN_URL,
+        """SELECT DISTINCT c.relname, a.attname FROM pg_rewrite r
+           JOIN pg_class v ON v.oid = r.ev_class
+           JOIN pg_depend d ON d.classid = 'pg_rewrite'::regclass AND d.objid = r.oid
+           JOIN pg_class c ON d.refclassid = 'pg_class'::regclass AND c.oid = d.refobjid
+           JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = d.refobjsubid
+           WHERE v.relnamespace = 'core'::regnamespace AND a.attname <> 'id'
+             AND c.relname IN ('hubspot_contacts', 'hubspot_deals')""",
+    )
+    assert set(read) == {
+        (f"hubspot_{o}", f) for o, fs in CORE_FIELDS.items() for f in (*fs, LAST_MODIFIED[o])
+    }
+
+
 def test_stale_deals_per_manager_matches_the_seed_oracle(config: Config) -> None:
     run(config)
     stale = rows(
@@ -153,6 +171,7 @@ def test_freshness_is_the_latest_run(config: Config) -> None:
     assert rows(MCP_URL, "SELECT source, object, as_of, ok, lost FROM business.freshness") == [
         ("hubspot", "contacts", as_of, True, 0),
         ("hubspot", "deals", as_of, True, 0),
+        ("seamjoin", "views", as_of, True, 0),
     ]
 
 
@@ -167,6 +186,7 @@ def test_freshness_shows_a_failed_reconciliation(config: Config, admin: Any) -> 
     assert rows(MCP_URL, "SELECT object, ok, lost FROM business.freshness") == [
         ("contacts", True, 0),
         ("deals", False, 1),
+        ("views", True, 0),
     ]
 
 
@@ -315,7 +335,7 @@ def test_mcp_role_reads_business_with_a_time_limit(config: Config) -> None:
     run(config)
     run(config, SYNC_AT + timedelta(hours=1))
     assert rows(MCP_URL, "SELECT count(*) FROM business.open_deals")[0][0] > 0
-    assert rows(MCP_URL, "SELECT count(*) FROM business.freshness") == [(2,)]
+    assert rows(MCP_URL, "SELECT count(*) FROM business.freshness") == [(3,)]
     assert rows(MCP_URL, "SHOW statement_timeout") == [("5s",)]
     with pytest.raises(errors.QueryCanceled):
         rows(MCP_URL, "SELECT pg_sleep(6)")
@@ -456,7 +476,7 @@ def test_an_edited_file_in_the_folder_rebuilds_the_views(config: Config, tmp_pat
     assert rows(SYNC_URL, "SELECT people FROM core.people_count") == [(len(COMPANY.contacts),)]
 
 
-def test_status_shows_each_source_the_refusal_and_what_is_not_stored(
+def test_status_shows_each_source_the_views_and_the_refusal(
     config: Config, capsys: pytest.CaptureFixture[str]
 ) -> None:
     from seamjoin import cli
@@ -467,13 +487,13 @@ def test_status_shows_each_source_the_refusal_and_what_is_not_stored(
     sync._record_failure(config, ms(SYNC_AT), "SyncAlreadyRunning", {"seamjoin": (sync.REFUSED,)})
     assert cli.status(SYNC_URL) == 0
     out = capsys.readouterr().out.splitlines()
-    assert [line.split(": data as of ")[0] for line in out[:2]] == [
+    assert [line.split(":")[0] for line in out[:3]] == [
         "hubspot contacts",
         "hubspot deals",
+        "views and questions",
     ]
-    assert all(line.endswith(": ok") for line in out[:2]) and len(out) == 4
-    assert out[2].startswith("Latest refused sync (another was running): ")
-    assert out[3] == cli.NOT_STORED
+    assert all(line.endswith(": ok") for line in out[:3]) and len(out) == 4
+    assert out[3].startswith("Latest refused sync (another was running): ")
     sync._record_failure(config, ms(SYNC_AT), "PipelineStepFailed", {"hubspot": ("deals",)})
     assert cli.status(SYNC_URL) == 1
     assert "failed (PipelineStepFailed)" in capsys.readouterr().out

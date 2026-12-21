@@ -14,8 +14,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import psycopg2  # type: ignore[import-untyped]
 import pytest
-from deployment import DEMO
+from deployment import DEMO, POSTGRES_SECTION
 from mcp import Client
 from test_layers import MCP_URL, NOW, TOKEN, rows
 from test_matching import (  # noqa: F401 - fixtures
@@ -26,6 +27,8 @@ from test_matching import (  # noqa: F401 - fixtures
     sync_demo,
 )
 
+from seamjoin import sync
+from seamjoin.config import load as load_config
 from seamjoin.demo.bookings import generate
 from seamjoin.demo.company import generate as generate_company
 from seamjoin.demo.hubspot import HubSpotState, serve
@@ -258,3 +261,42 @@ def test_a_question_over_one_of_the_sources_ignores_the_other(
     assert call("deals_and_visits").is_error
     out = call("stale_deals")
     assert not out.is_error and out.structured_content["warning"] is None
+
+
+def test_a_deployment_with_only_postgres_answers_its_question(
+    admin: Any, bookings_url: str, tmp_path: Path
+) -> None:
+    text = (DEMO / "seamjoin.toml").read_text()
+    section = POSTGRES_SECTION + text.split(POSTGRES_SECTION)[1].split("\n[phones]")[0]
+    folder = tmp_path / "deployment"
+    (folder / "translate").mkdir(parents=True)
+    (folder / "questions").mkdir()
+    (folder / "seamjoin.toml").write_text(
+        'timezone = "Europe/Kyiv"\n' + section.replace("[postgres.visits]", "[postgres.visits2]")
+    )
+    source = psycopg2.connect(bookings_url)
+    with source, source.cursor() as cur:  # a digit in the table's name, as clients have them
+        cur.execute("ALTER TABLE visits RENAME TO visits2")
+    source.close()
+    visits = (DEMO / "translate" / "visits.sql").read_text()
+    (folder / "translate" / "visits.sql").write_text(visits.replace("_visits;", "_visits2;"))
+    head, tail = TOML.split("[[sources]]", 1)[0], TOML.split("[[sources]]", 2)[2]
+    toml = f"{head}[[sources]]{tail}".replace('object = "visits"', 'object = "visits2"')
+    toml = toml.replace('\n[[output.fields]]\nname = "deals"\ntype = "integer"\n', "")
+    (folder / "questions" / "visits.toml").write_text(toml)
+    (folder / "questions" / "visits.sql").write_text(
+        SQL.split("-- answer")[0] + "-- answer\nSELECT visits FROM business.visit_totals\n"
+    )
+    env = demo_env("", tmp_path, SEAMJOIN_BOOKINGS_URL=bookings_url)
+    at = int(SYNC_AT.timestamp() * 1000)
+    runs = sync.run(load_config({**env, "SEAMJOIN_DEPLOYMENT": str(folder)}), now_ms=at)
+    assert [(r.source, r.object, r.ok) for r in runs] == [("postgres", "visits2", True)]
+
+    async def go() -> Any:
+        async with Client(build_server(folder)) as c:
+            return (await c.call_tool("visits", {})).structured_content
+
+    a = asyncio.run(go())
+    assert a["warning"] is None and a["totals"] == [{"visits": len(generate(1, NOW)["visits"])}]
+    views = "SELECT viewname FROM pg_views WHERE schemaname = 'business' ORDER BY 1"
+    assert rows(MCP_URL, views) == [("freshness",), ("visit_totals",)]
