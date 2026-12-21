@@ -156,6 +156,7 @@ def resources(hub: HubSpot, upper_ms: int) -> list[DltResource]:
                 "label": "text",
                 "display_order": "bigint",
                 "is_closed": "bool",
+                "stage_group": "text",
             }
         ),
     )

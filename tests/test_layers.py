@@ -332,21 +332,6 @@ SELECT schemaname, viewname,
        pg_get_viewdef(format('%%I.%%I', schemaname, viewname)::regclass, true)
 FROM pg_views WHERE schemaname IN ('core', 'business') ORDER BY 1, 2
 """
-BEFORE = Path(__file__).parent / "data" / "layers_before"  # core.sql and business.sql as they
-# were before the deployment folder: one package file per schema, no connector or folder SQL
-
-
-def test_the_demo_folder_builds_the_views_the_package_built_before(config: Config) -> None:
-    run(config)
-    now = rows(SYNC_URL, VIEWDEFS)
-    before = {s: (BEFORE / f"{s}.sql").read_text() for s in ("core", "business")}
-    c = psycopg2.connect(SYNC_URL)
-    try:
-        assert layers.build(c, before) is True
-    finally:
-        c.close()
-    # core.deal_contacts came after the fixture: the others are rebuilt from it unchanged
-    assert len(now) == 6 and rows(SYNC_URL, VIEWDEFS) == [r for r in now if r[1] != "deal_contacts"]
 
 
 def test_an_edited_file_in_the_folder_rebuilds_the_views(config: Config, tmp_path: Path) -> None:

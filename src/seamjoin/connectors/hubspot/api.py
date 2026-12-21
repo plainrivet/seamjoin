@@ -25,6 +25,7 @@ Facts this relies on (developers.hubspot.com, read 2026-12-19, and a live test a
   on a record that lacks one.
 """
 
+import re
 import time
 from collections.abc import Iterator
 from datetime import datetime
@@ -45,6 +46,7 @@ HUBSPOT_API = "https://api.hubapi.com"
 OBJECTS = ("contacts", "deals")
 LAST_MODIFIED = {"contacts": "lastmodifieddate", "deals": "hs_lastmodifieddate"}
 TYPES = ("text", "time")  # a field's type in seamjoin.toml
+GROUP_NAME = re.compile(r"[a-z]+(_[a-z]+)*")  # a group's name in [hubspot.stage_groups]
 
 
 class SyncError(Exception):
@@ -66,7 +68,7 @@ class HubSpot:
         backoff_factor: float = 1,
         max_attempts: int = 6,
     ) -> None:
-        self.fields, token, self.base = settings(config)
+        self.fields, token, self.base, self.stage_group_of = settings(config)
         self.search_page = search_page
         self.search_interval_s = search_interval_s
         self.association_batch = association_batch
@@ -191,7 +193,19 @@ class HubSpot:
             }
 
     def stages(self) -> Iterator[dict[str, Any]]:
-        for pipeline in self._get(f"/crm/pipelines/{API_VERSION}/deals", {})["results"]:
+        """Every stage of every pipeline with its configured group (None when it has none). A
+        group names stage ids, not pipeline and id: two pipelines that both have a stage with that
+        id both get its group, and one listing it is enough for a named stage to count as listed."""
+        pipelines = self._get(f"/crm/pipelines/{API_VERSION}/deals", {})["results"]
+        listed = {s["id"] for pipeline in pipelines for s in pipeline["stages"]}
+        for stage, group in self.stage_group_of.items():
+            # No stage at all is for the load to refuse (`stages_or_stop`), with its own message.
+            if listed and stage not in listed:
+                raise SyncError(
+                    f"HubSpot lists no deal stage {stage!r}, named in seamjoin.toml"
+                    f" [hubspot.stage_groups] {group}"
+                )
+        for pipeline in pipelines:
             for s in pipeline["stages"]:
                 yield {
                     "pipeline_id": pipeline["id"],
@@ -199,6 +213,7 @@ class HubSpot:
                     "label": s["label"],
                     "display_order": s["displayOrder"],
                     "is_closed": s["metadata"]["isClosed"] == "true",
+                    "stage_group": self.stage_group_of.get(s["id"]),
                 }
 
     def _list(self, path: str, params: dict[str, Any]) -> Iterator[dict[str, Any]]:
@@ -213,9 +228,10 @@ class HubSpot:
             after = nxt["after"]
 
 
-def settings(config: Config) -> tuple[dict[str, dict[str, str]], str, str]:
+def settings(config: Config) -> tuple[dict[str, dict[str, str]], str, str, dict[str, str]]:
     """The [hubspot] section checked: fields per object, the token from the variable it names,
-    the base URL (SEAMJOIN_HUBSPOT_BASE_URL, for the emulator; HubSpot's otherwise)."""
+    the base URL (SEAMJOIN_HUBSPOT_BASE_URL, for the emulator; HubSpot's otherwise), and the
+    group of each stage named in [hubspot.stage_groups]."""
     section = config.settings.get("hubspot")
     if not isinstance(section, dict):
         raise ConfigError("seamjoin.toml: no [hubspot] section")
@@ -226,7 +242,7 @@ def settings(config: Config) -> tuple[dict[str, dict[str, str]], str, str]:
     if not token:
         raise ConfigError(f"missing setting: {token_env.strip()}")
     base = config.env.get("SEAMJOIN_HUBSPOT_BASE_URL", "").strip().rstrip("/")
-    return fields(section), token, base or HUBSPOT_API
+    return fields(section), token, base or HUBSPOT_API, stage_groups(section)
 
 
 def fields(section: dict[str, Any]) -> dict[str, dict[str, str]]:
@@ -249,6 +265,37 @@ def fields(section: dict[str, Any]) -> dict[str, dict[str, str]]:
                 ' = "time"'
             )
         out[object_type] = dict(got)
+    return out
+
+
+def stage_groups(section: dict[str, Any]) -> dict[str, str]:
+    """Stage id to group name from [hubspot.stage_groups] (optional): names in words (a-z, single
+    underscores) to non-empty lists of distinct stage ids. A stage in two groups is an error: a
+    deal has one group."""
+    got = section.get("stage_groups", {})
+    if not isinstance(got, dict):
+        raise ConfigError("seamjoin.toml: [hubspot.stage_groups] must be a table")
+    out: dict[str, str] = {}
+    for group, stages in got.items():
+        where = f"seamjoin.toml: [hubspot.stage_groups] {group}"
+        if not GROUP_NAME.fullmatch(group):
+            raise ConfigError(
+                f"{where}: the name must be words of a-z joined by single underscores"
+            )
+        if (
+            not isinstance(stages, list)
+            or not stages
+            or not all(isinstance(s, str) and s and s == s.strip() for s in stages)
+            or len(set(stages)) != len(stages)
+        ):
+            raise ConfigError(
+                f"{where} must be a non-empty list of distinct stage ids"
+                " (strings, no spaces around them)"
+            )
+        for stage in stages:
+            if stage in out:
+                raise ConfigError(f"{where}: stage {stage} is also in group {out[stage]}")
+            out[stage] = group
     return out
 
 

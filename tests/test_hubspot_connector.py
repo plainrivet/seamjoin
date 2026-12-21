@@ -56,6 +56,7 @@ RAW_TYPES = {
     "hubspot_owners": {"id": V, "first_name": V, "last_name": V, "email": V},
     "hubspot_deal_stages": {
         "pipeline_id": V, "id": V, "label": V, "display_order": "bigint", "is_closed": "boolean",
+        "stage_group": V,
     },
 }  # fmt: skip
 
@@ -1119,3 +1120,185 @@ def test_a_rejected_link_answer_in_a_later_sync_keeps_the_old_rows_and_the_next_
     state.rewrite_associations = None
     run(config, at_ms=LATER2)
     assert deal_links(conn) == FIRST_LINKS | {(deal, spare)}
+
+
+# Stage groups: [hubspot.stage_groups], raw.hubspot_deal_stages.stage_group, core.deals.stage_group.
+
+AFTER = '[hubspot.stage_groups]\nafter_inspection = ["inspection", "estimate"]\n'
+
+
+def with_groups(tmp_path: Path, config: Config, groups: str) -> Config:
+    """The demo's HubSpot folder with its [hubspot.stage_groups] section replaced by `groups`
+    (whole section text, or "" for none)."""
+    text = (hubspot_only() / "seamjoin.toml").read_text()
+    start = text.index("[hubspot.stage_groups]")
+    end = text.index("\n\n", start)
+    folder = tmp_path / "groups"
+    folder.mkdir()
+    (folder / "seamjoin.toml").write_text(text[:start] + groups + text[end:])
+    return demo_config(DB_URL, TOKEN, config.env["SEAMJOIN_HUBSPOT_BASE_URL"],
+                       str(config.pipelines_dir), folder)  # fmt: skip
+
+
+def deal_loads(conn: Any) -> dict[str, str]:
+    """Deal id to the load that wrote its row."""
+    with conn.cursor() as cur:
+        cur.execute("SELECT id, _dlt_load_id FROM raw.hubspot_deals")
+        got = dict(cur.fetchall())
+    conn.commit()
+    return got
+
+
+def deal_groups(conn: Any) -> dict[str, str | None]:
+    with conn.cursor() as cur:
+        cur.execute("SELECT stage, stage_group FROM core.deals")
+        got = dict(cur.fetchall())
+    conn.commit()  # an open read would block the next sync's ALTER TABLE
+    return got
+
+
+@pytest.mark.parametrize(
+    ("groups", "message"),
+    [
+        ('[hubspot.stage_groups]\nAfter = ["a"]\n', "the name must be words"),
+        ('[hubspot.stage_groups]\nafter__x = ["a"]\n', "the name must be words"),
+        ('[hubspot.stage_groups]\n"after-x" = ["a"]\n', "the name must be words"),
+        ('[hubspot.stage_groups]\nafter2 = ["a"]\n', "the name must be words"),
+        ("[hubspot.stage_groups]\nafter = []\n", "non-empty list"),
+        ('[hubspot.stage_groups]\nafter = "a"\n', "non-empty list"),
+        ("[hubspot.stage_groups]\nafter = [1]\n", "non-empty list"),
+        ('[hubspot.stage_groups]\nafter = [""]\n', "non-empty list"),
+        ('[hubspot.stage_groups]\nafter = [" inspection"]\n', "no spaces around"),
+        ('[hubspot.stage_groups]\nafter = ["a", "a"]\n', "distinct"),
+        ('[hubspot.stage_groups]\nx = ["a"]\ny = ["b", "a"]\n', "stage a is also in group x"),
+    ],
+)
+def test_a_wrong_stage_group_setting_stops_the_sync_before_anything_is_written(
+    conn: Any, config: Config, tmp_path: Path, groups: str, message: str
+) -> None:
+    from seamjoin.config import ConfigError
+
+    with pytest.raises(ConfigError, match=message):
+        run(with_groups(tmp_path, config, groups))
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('meta.sync_runs'), to_regclass('raw.hubspot_deals')")
+        assert cur.fetchone() == (None, None)
+
+
+@pytest.mark.parametrize("groups", ["", AFTER, AFTER + 'later = ["approved", "done"]\n'])
+def test_a_right_stage_group_setting_or_none_is_accepted(
+    conn: Any, config: Config, tmp_path: Path, groups: str
+) -> None:
+    hubspot.check(with_groups(tmp_path, config, groups))
+
+
+def test_a_named_stage_hubspot_does_not_list_stops_the_sync_before_anything_is_loaded(
+    conn: Any, state: HubSpotState, config: Config, tmp_path: Path
+) -> None:
+    run(config)
+    before = deal_groups(conn), deal_loads(conn)
+    changed = next(iter(state.records["deals"].values()))
+    changed.updated = SYNC_AT + timedelta(
+        minutes=30
+    )  # a change the stopped sync must not half-load
+    named = with_groups(tmp_path, config, AFTER.replace('"estimate"', '"no_such_stage"'))
+    with pytest.raises(Exception) as caught:
+        run(named, at_ms=LATER)
+    assert "no deal stage 'no_such_stage'" in chain(caught.value)
+    assert "after_inspection" in chain(caught.value)
+    assert (deal_groups(conn), deal_loads(conn)) == before
+
+
+def test_stage_rows_and_deals_carry_their_group_or_null(
+    conn: Any, state: HubSpotState, config: Config, tmp_path: Path
+) -> None:
+    run(config)
+    with conn.cursor() as cur:
+        cur.execute("SELECT id, stage_group FROM raw.hubspot_deal_stages")
+        got = dict(cur.fetchall())
+    conn.commit()
+    assert got == {
+            "request": None, "inspection": "after_inspection", "estimate": "after_inspection",
+            "approved": None, "done": None, "declined": None,
+        }  # fmt: skip
+    groups = deal_groups(conn)
+    assert {s for s, g in groups.items() if g} == {"inspection", "estimate"}
+    assert {g for g in groups.values() if g} == {"after_inspection"}
+    run(with_groups(tmp_path, config, ""), at_ms=LATER)  # no section: as before, no group
+    assert set(deal_groups(conn).values()) == {None}
+
+
+def test_changing_only_the_config_changes_the_answer_for_deals_that_did_not_change(
+    conn: Any, state: HubSpotState, config: Config, tmp_path: Path
+) -> None:
+    run(config)
+    before, loads = deal_groups(conn), deal_loads(conn)
+    other = with_groups(tmp_path, config, '[hubspot.stage_groups]\nlate = ["approved"]\n')
+    run(other, at_ms=LATER)
+    assert deal_loads(conn) == loads  # no deal was read again
+    after = deal_groups(conn)
+    assert {s for s, g in before.items() if g} == {"inspection", "estimate"}
+    assert {s for s, g in after.items() if g} == {"approved"}
+    assert set(after.values()) == {None, "late"}
+
+
+def test_a_stage_id_in_two_pipelines_gives_both_stages_its_group(
+    conn: Any, state: HubSpotState, config: Config, tmp_path: Path
+) -> None:
+    first = state.pipelines[0]
+    state.pipelines.append({**first, "id": "second", "stages": [
+        {**s, "id": "special" if s["id"] == "estimate" else s["id"]} for s in first["stages"]
+    ]})  # fmt: skip
+    grouped = with_groups(tmp_path, config, AFTER.replace('"estimate"', '"special"'))
+    run(grouped)
+    with conn.cursor() as cur:
+        cur.execute(
+            "SELECT pipeline_id, id FROM raw.hubspot_deal_stages WHERE stage_group IS NOT NULL"
+            " ORDER BY 1, 2"
+        )
+        # "inspection" is in both pipelines, "special" only in the second: listed once is enough
+        assert cur.fetchall() == [("default", "inspection"), ("second", "inspection"),
+                                  ("second", "special")]  # fmt: skip
+
+
+@pytest.mark.parametrize("groups", ["", AFTER])
+def test_a_database_without_the_group_column_gets_it_on_the_next_sync(
+    conn: Any,
+    state: HubSpotState,
+    config: Config,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    groups: str,
+) -> None:
+    deployment = with_groups(tmp_path, config, groups)
+    real_columns, real_stages, real_texts = (
+        hubspot.source.columns,
+        HubSpot.stages,
+        sync.layers.sql_texts,
+    )
+
+    def old_columns(types: dict[str, str]) -> Any:
+        return real_columns({k: v for k, v in types.items() if k != "stage_group"})
+
+    def old_stages(self: HubSpot) -> Iterator[dict[str, Any]]:
+        for row in real_stages(self):
+            row.pop("stage_group")
+            yield row
+
+    def old_texts(c: Config) -> dict[str, str]:
+        texts = real_texts(c)
+        assert " s.stage_group," in texts["hubspot"]
+        texts["hubspot"] = texts["hubspot"].replace(" s.stage_group,", "")
+        return texts
+
+    with monkeypatch.context() as before:  # the version before: no column, a core without it
+        before.setattr(hubspot.source, "columns", old_columns)
+        before.setattr(HubSpot, "stages", old_stages)
+        before.setattr(sync.layers, "sql_texts", old_texts)
+        run(deployment)
+    assert "stage_group" not in raw_columns(conn, "hubspot_deal_stages")
+    conn.commit()
+    run(deployment, at_ms=LATER)  # the current version, nothing changed in HubSpot
+    assert "stage_group" in raw_columns(conn, "hubspot_deal_stages")
+    expected = {"inspection", "estimate"} if groups else set()
+    assert {s for s, g in deal_groups(conn).items() if g} == expected

@@ -6,6 +6,12 @@
 [hubspot]
 token_env = "SEAMJOIN_HUBSPOT_TOKEN"
 
+# Groups of deal stages (stage ids, in whichever pipeline has them), so a question can ask for "after the
+# inspection" without ids in its SQL: core.deals.stage_group. A stage is in at most one group;
+# a stage HubSpot does not list stops the sync. Changing it takes effect at the next sync.
+[hubspot.stage_groups]
+after_inspection = ["inspection", "estimate"]
+
 # The fields read into raw, each "text" or "time"; the last-modified field is required. Every
 # field must exist in HubSpot (checked at the start of each sync); after a change to this list
 # the next sync reads every record once, so existing rows get an added field.

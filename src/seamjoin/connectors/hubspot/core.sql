@@ -11,10 +11,11 @@ SELECT id AS person_id, firstname AS first_name, lastname AS last_name, email, p
 FROM raw.hubspot_contacts;
 
 -- A stage HubSpot does not list (pipeline edited since) counts as open: better shown with no
--- label than silently left out of "open deals".
+-- label than silently left out of "open deals". Such a deal has no stage_group either: a question
+-- about a group does not count it.
 CREATE VIEW core.deals AS
 SELECT d.id AS deal_id, d.dealname AS name, d.dealstage AS stage, s.label AS stage_label,
-       s.is_closed IS NOT TRUE AS is_open, d.hubspot_owner_id AS manager_id,
+       s.is_closed IS NOT TRUE AS is_open, s.stage_group, d.hubspot_owner_id AS manager_id,
        d.createdate AS created_at, d.hs_lastmodifieddate AS last_changed_at
 FROM raw.hubspot_deals d
 LEFT JOIN raw.hubspot_deal_stages s ON s.pipeline_id = d.pipeline AND s.id = d.dealstage;
