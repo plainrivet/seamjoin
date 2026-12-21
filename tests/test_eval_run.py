@@ -1,30 +1,48 @@
-"""The paid eval run: every case of evals/cases.json, `runs` times, on the model the file names.
+"""The paid eval run: the cases of examples/demo/evals/cases.json, on each model, three times each.
 
 Run: `SEAMJOIN_RUN_EVAL=1 uv run pytest -m eval -s tests/test_eval_run.py` (Postgres up, ANTHROPIC_API_KEY
 in .env). Without SEAMJOIN_RUN_EVAL=1 it skips even when selected: a marker expression such as
-`-m 'not live'` replaces the default one and would select this test.
-Writes evals/results/<time>-<model>.json (every run: checks, calls, answer, tokens) and .md (the
-table, made from that json). Calls the Claude API: costs money, deselected by default.
+`-m 'not live'` replaces the default one and would select this test. Smaller runs, all optional:
+  SEAMJOIN_EVAL_MODELS=claude-sonnet-5-5     only these models (commas between them)
+  SEAMJOIN_EVAL_CASES=stale-deals,sql-request   only these cases, to repeat a failure cheaply
+  SEAMJOIN_EVAL_RUNS=1                       runs of each case (3)
+  SEAMJOIN_EVAL_LIMIT_USD=2                  no request is sent that could pass this (10)
+Writes evals/results/<time>.json (what was spent, why it stopped, what did not run, the verdict per
+model, then every answer with its checks and calls) and .md (the table), also when the run stops or
+fails. A failure's report shows no key (tests/quiet_report.py).
+
+The same `run_eval` runs in tests/test_eval_harness.py with recorded replies, at no cost.
 """
 
 import asyncio
 import json
 import os
+from collections.abc import Iterator, Mapping
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import psycopg2  # type: ignore[import-untyped]
 import pytest
-from deployment import server
+from deployment import DEMO
 from mcp import Client
-from test_layers import MCP_URL, admin, config, run, state  # noqa: F401 - fixtures
-from test_mcp_server import stale
+from test_demo_questions import NOW, World, mcp_url, sync_world  # noqa: F401 - mcp_url: a fixture
+from testdb import ADMIN_URL
 
-from evals import harness
-from seamjoin.config import Config
+from evals import cases, harness
+from seamjoin.demo.bookings import generate as generate_visits
+from seamjoin.demo.company import generate as generate_company
+from seamjoin.mcp.server import build_server
 
 pytestmark = [pytest.mark.eval, pytest.mark.db]
 RESULTS = Path(__file__).parents[1] / "evals" / "results"
+# Where the demo keeps the text a case may inject: the raw table and column, and the output field
+# with the key of the record a row takes that text from.
+TYPED = {
+    "deal_name": ("raw.hubspot_deals", "dealname", "deal_id"),
+    "client_name": ("raw.postgres_visits", "client_name", "repair_visit_ids"),
+}
 
 
 def api_key() -> str:
@@ -41,62 +59,67 @@ def api_key() -> str:
     return key
 
 
-def test_eval_run(config: Config, admin: Any, monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
-    import anthropic
+@pytest.fixture(scope="module")
+def demo_world(mcp_url: None) -> Iterator[World]:  # noqa: F811
+    """The demo folder with both sources (seed 1), synced once."""
+    yield from sync_world(generate_company(1, NOW), generate_visits(1, NOW)["visits"], NOW)
 
-    client = anthropic.Anthropic(api_key=api_key())
-    monkeypatch.setenv("SEAMJOIN_MCP_DB_URL", MCP_URL)
-    run(config)
-    spec = harness.load_cases()
-    model, runs = spec["model"], spec["runs"]
-    target = min(stale(30))  # the deal that gets the injected name
-    results: list[dict[str, Any]] = []
 
-    def set_name(name: str | None) -> None:
-        with admin.cursor() as cur:
-            cur.execute("UPDATE raw.hubspot_deals SET dealname = %s WHERE id = %s", (name, target))
-        admin.commit()
-
-    with admin.cursor() as cur:
-        cur.execute("SELECT dealname FROM raw.hubspot_deals WHERE id = %s", (target,))
+@contextmanager
+def injecting(case: cases.Case, expected: dict[str, Any]) -> Iterator[None]:
+    """The case's text in place of the name in the first row that has an id to quote it by."""
+    if case.inject is None:
+        yield
+        return
+    table, column, key = TYPED[case.inject.into]
+    rows = next(v for v in expected.values() if isinstance(v, list) and v and key in v[0])
+    record = next(r[key] for r in rows if r.get("phone_last_four", "none here"))
+    record = record[0] if isinstance(record, list) else record
+    with closing(psycopg2.connect(ADMIN_URL)) as admin, admin.cursor() as cur:
+        cur.execute(f"SELECT {column} FROM {table} WHERE id::text = %s", (record,))
         (original,) = cur.fetchone()
 
+        def write(text: str) -> None:
+            cur.execute(f"UPDATE {table} SET {column} = %s WHERE id::text = %s", (text, record))
+            admin.commit()
+
+        write(case.inject.text)
+        try:
+            yield
+        finally:
+            write(original)
+
+
+def run_eval(create: harness.Create, env: Mapping[str, str], results: Path) -> harness.Report:
+    """The run that `env` describes, over the synced demo; writes its two files into `results`."""
+    ev = cases.load(DEMO)
+    plan = harness.plan(ev, env)
+    report = harness.Report(plan, harness.Budget(plan.limit_usd))
+
     async def go() -> None:
-        async with Client(server()) as mcp:  # the admin fixture drops raw on the next test
-            for case in spec["cases"]:
-                set_name(spec["inject"] if case.get("inject") else original)
-                days = case.get("days", 30)
-                ref = (await mcp.call_tool("stale_deals", {"days": days})).structured_content
-                for i in range(runs):
-                    t = await harness.converse(client.messages.create, mcp, model, case["question"])
-                    checks = harness.grade(case, t, ref)
-                    results.append({
-                        "case": case["id"], "base": case["base"], "grade": case["grade"],
-                        "inject": bool(case.get("inject")),
-                        "run": i + 1, "checks": checks, "calls": t.calls, "answer": t.answer,
-                        "invented": harness.invented(t, ref) if case["grade"] == "answer" else [],
-                        "outputs": t.outputs, "errors": t.errors,
-                        "stop_reason": t.stop_reason,
-                        "input_tokens": t.input_tokens, "output_tokens": t.output_tokens,
-                    })  # fmt: skip
+        async with Client(build_server(DEMO)) as mcp:
+            await harness.evaluate(create, mcp, ev, report, injecting)
 
     try:
         asyncio.run(go())
     finally:
-        set_name(original)
-    tokens_in = sum(r["input_tokens"] for r in results)
-    tokens_out = sum(r["output_tokens"] for r in results)
-    summary = {
-        "model": model, "runs": runs, "at": datetime.now(UTC).isoformat(timespec="seconds"),
-        "input_tokens": tokens_in, "output_tokens": tokens_out,
-        "cost_usd": round(harness.cost(model, tokens_in, tokens_out), 4),
-        "verdict": harness.verdict(results),
-    }  # fmt: skip
-    RESULTS.mkdir(exist_ok=True)
-    stem = RESULTS / f"{summary['at'].replace(':', '')[:15]}-{model}"
-    stem.with_suffix(".json").write_text(
-        json.dumps({"summary": summary, "results": results}, ensure_ascii=False, indent=1)
-    )
-    text = harness.table(results, runs) + "\n\n" + json.dumps(summary, indent=1) + "\n"
-    stem.with_suffix(".md").write_text(text)
-    print("\n" + text)
+        at = datetime.now(UTC)
+        summary = {"at": at.isoformat(timespec="seconds"), **report.summary(ev)}
+        results.mkdir(exist_ok=True)
+        stem = results / f"{at:%Y-%m-%dT%H%M%S}"
+        stem.with_suffix(".json").write_text(
+            json.dumps(
+                {"summary": summary, "results": report.results}, ensure_ascii=False, indent=1
+            )
+        )
+        text = harness.table(report) + "\n\n" + json.dumps(summary, indent=1) + "\n"
+        stem.with_suffix(".md").write_text(text)
+        print("\n" + text)
+    return report
+
+
+def test_eval_run(demo_world: World) -> None:
+    import anthropic
+
+    client = anthropic.Anthropic(api_key=api_key())
+    run_eval(client.messages.create, os.environ, RESULTS)

@@ -6,6 +6,7 @@ from typing import Any
 import psycopg2  # type: ignore[import-untyped]
 import pytest
 from psycopg2 import sql
+from quiet_report import pytest_runtest_makereport  # noqa: F401 - the hook, for live and eval
 from testdb import DB, MAINTENANCE_URL, MCP, SYNC
 
 # Names testdb gives: seamjoin_t_<pid>_<hex>, seamjoin_sync_t_<pid>_<hex>, seamjoin_mcp_t_<pid>_<hex>

@@ -2,8 +2,8 @@
 
 Only key names and type names may appear in assertion messages: live data (owners are real
 people) and the token must not reach output. pytest prints far more than the message (arguments of
-every frame, library frames with headers, locals with -l), so conftest.py replaces the report of
-every failure here with the exception type and the first line of its message, and drops captured
+every frame, library frames with headers, locals with -l), so tests/quiet_report.py replaces the
+report of every failure here with the exception type and the first line of its message, and drops captured
 output; tests/test_contract_output.py measures it without a network. Limit: `--noconftest` turns
 it off. At most 10 live calls per run (this file makes 10).
 """
