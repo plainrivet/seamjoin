@@ -20,7 +20,7 @@ from typing import Any
 
 import psycopg2  # type: ignore[import-untyped]
 import pytest
-from deployment import DEMO, demo_config
+from deployment import DEMO, demo_config, hubspot_only
 from testdb import ADMIN_URL
 
 from seamjoin import sync
@@ -400,7 +400,7 @@ def test_kill_9_mid_sync_then_rerun(conn: Any, state: HubSpotState, config: Conf
         "SEAMJOIN_HUBSPOT_TOKEN": TOKEN,
         "SEAMJOIN_HUBSPOT_BASE_URL": config.env["SEAMJOIN_HUBSPOT_BASE_URL"],
         "SEAMJOIN_PIPELINES_DIR": str(config.pipelines_dir),
-        "SEAMJOIN_DEPLOYMENT": str(DEMO),
+        "SEAMJOIN_DEPLOYMENT": str(hubspot_only()),
     }
     child = subprocess.Popen(
         [sys.executable, "-m", "seamjoin.sync"],
@@ -596,11 +596,11 @@ TELEMETRY_HOST = "telemetry.scalevector.ai"  # dlt's default telemetry endpoint 
 
 
 def deployment_with(tmp_path: Path, extra: str = "") -> Path:
-    """A copy of the demo folder; `extra` is appended to its seamjoin.toml, whose last section
-    is [hubspot.deals]."""
+    """A copy of the demo's HubSpot-only folder; `extra` is appended to its seamjoin.toml, whose
+    last section is [hubspot.deals]."""
     folder = tmp_path / "deployment"
     folder.mkdir()
-    (folder / "seamjoin.toml").write_text((DEMO / "seamjoin.toml").read_text() + extra)
+    (folder / "seamjoin.toml").write_text((hubspot_only() / "seamjoin.toml").read_text() + extra)
     return folder
 
 

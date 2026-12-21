@@ -27,7 +27,7 @@ from urllib.parse import urlsplit, urlunsplit
 import dlt
 import psycopg2  # type: ignore[import-untyped]
 import pytest
-from deployment import DEMO
+from deployment import hubspot_only
 from dlt.common.normalizers.naming.snake_case import NamingConvention
 from dlt.pipeline.state_sync import decompress_state
 from psycopg2 import sql
@@ -74,8 +74,12 @@ SELECT id::text AS deal_id, client_name AS name, status AS stage_label, NULL::te
        changed_at AS last_changed_at, status <> 'done' AS is_open
 FROM raw.postgres_visits;
 """
+# With both sources the matching of people is built, and it reads core.visits: a deployment must
+# define it (here the same rows as visits, with no phone or email to match by).
 TRANSLATE_NEXT_TO_HUBSPOT = """
 CREATE VIEW core.client_deals AS SELECT id AS deal_id, title FROM raw.postgres_deals;
+CREATE VIEW core.visits AS
+SELECT id AS visit_id, NULL::text AS phone, NULL::text AS email FROM raw.postgres_deals;
 """
 VISITS = """
 CREATE TABLE visits (
@@ -590,7 +594,7 @@ def test_a_table_named_deals_does_not_meet_hubspots(conn: Any, src: Any, tmp_pat
         cur.execute("INSERT INTO deals VALUES (1, 'one', %s), (2, 'two', %s)", (BASE, BASE))
     company = generate(1, datetime(2026, 12, 1, tzinfo=UTC))
     state = HubSpotState.from_company(company, SYNC_AT - timedelta(days=1))
-    toml = (DEMO / "seamjoin.toml").read_text() + (
+    toml = (hubspot_only() / "seamjoin.toml").read_text() + (
         '\n[postgres]\nurl_env = "SEAMJOIN_SOURCE_URL"\n[postgres.deals]\nkey = "id"\n'
         'changed = "changed_at"\ncolumns = ["title"]\n'
     )

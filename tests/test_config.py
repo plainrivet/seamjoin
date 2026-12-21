@@ -5,7 +5,7 @@ from dataclasses import replace
 from pathlib import Path
 
 import pytest
-from deployment import DEMO
+from deployment import DEMO, hubspot_only
 
 from seamjoin import cli
 from seamjoin.config import NO_FOLDER, Config, ConfigError, add_env_file, load, named
@@ -201,7 +201,7 @@ def test_the_command_refuses_a_second_sync_with_exit_3(
     def refused() -> int:
         raise sync.SyncAlreadyRunning("another sync is running; this one did not start")
 
-    monkeypatch.setenv("SEAMJOIN_DEPLOYMENT", str(DEMO))
+    monkeypatch.setenv("SEAMJOIN_DEPLOYMENT", str(hubspot_only()))
     monkeypatch.setattr(sync, "main", refused)
     assert cli.main(["sync"]) == 3
     assert capsys.readouterr().err == "seamjoin: another sync is running; this one did not start\n"
@@ -211,7 +211,7 @@ def test_the_command_refuses_a_second_sync_with_exit_3(
 def test_the_command_says_when_the_database_cannot_be_reached(
     command: str, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setenv("SEAMJOIN_DEPLOYMENT", str(DEMO))
+    monkeypatch.setenv("SEAMJOIN_DEPLOYMENT", str(hubspot_only()))
     monkeypatch.setenv("SEAMJOIN_DB_URL", "postgresql://nobody@127.0.0.1:1/x")
     monkeypatch.setenv("SEAMJOIN_HUBSPOT_TOKEN", "t")
     assert cli.main([command]) == 1

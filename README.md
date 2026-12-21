@@ -14,6 +14,11 @@ compare is reported as skipped, not passed.
 
 The demo bookings database (field visits of the same fictional company) comes from `src/seamjoin/demo/bookings.py`;
 `python -m seamjoin.demo.bookings_db` creates and fills it as its own database (`seamjoin_bookings`) in the local Docker Postgres.
+The demo deployment reads it: set `SEAMJOIN_BOOKINGS_URL` (the variable `examples/demo/seamjoin.toml` names; a
+sync without it stops with `missing setting: SEAMJOIN_BOOKINGS_URL`) to that database, for the local container
+`postgresql://seamjoin:seamjoin_local@127.0.0.1:56432/seamjoin_bookings` (the password is for that container only).
+`raw` then holds the clients' names, phones and emails in plain text. Give the sync a role that can only read the
+client's database.
 
 `seamjoin sync | serve | status --deployment <folder>` (or `SEAMJOIN_DEPLOYMENT=<folder>`). The folder is
 the client's own: `seamjoin.toml` (sources and their fields; secrets only as names of environment variables),

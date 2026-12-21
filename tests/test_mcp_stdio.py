@@ -7,7 +7,7 @@ def test_the_server_starts_over_stdio() -> None:
     import sys
     from pathlib import Path
 
-    from deployment import DEMO
+    from deployment import hubspot_only
     from mcp import Client, StdioServerParameters
 
     import seamjoin
@@ -18,7 +18,7 @@ def test_the_server_starts_over_stdio() -> None:
             args=["-m", "seamjoin.mcp.server"],
             env={
                 "SEAMJOIN_MCP_DB_URL": "postgresql://nobody@127.0.0.1:1/x",
-                "SEAMJOIN_DEPLOYMENT": str(DEMO),
+                "SEAMJOIN_DEPLOYMENT": str(hubspot_only()),
                 # the code this test session imported, not whatever the venv's editable install
                 # points at
                 "PYTHONPATH": str(Path(seamjoin.__file__).parents[1]),

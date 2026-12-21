@@ -12,7 +12,7 @@ from typing import Any
 
 import psycopg2  # type: ignore[import-untyped]
 import pytest
-from deployment import DEMO, demo_config
+from deployment import demo_config, hubspot_only
 from psycopg2 import errors
 from testdb import ADMIN_URL, MCP, SYNC, url
 
@@ -354,7 +354,7 @@ def test_an_edited_file_in_the_folder_rebuilds_the_views(config: Config, tmp_pat
     from dataclasses import replace
 
     folder = tmp_path / "deployment"
-    shutil.copytree(DEMO, folder)
+    shutil.copytree(hubspot_only(), folder)
     (folder / "translate").mkdir()
     view = folder / "translate" / "people_count.sql"
     view.write_text("CREATE VIEW core.people_count AS SELECT count(*) AS n FROM core.people;")
@@ -408,7 +408,7 @@ def test_translate_sql_may_create_views_in_core_only(
     run(config)
     before = rows(SYNC_URL, VIEWDEFS)
     folder = tmp_path / "deployment"
-    shutil.copytree(DEMO, folder)
+    shutil.copytree(hubspot_only(), folder)
     (folder / "translate").mkdir()
     (folder / "translate" / "mine.sql").write_text(sql)
     c = psycopg2.connect(SYNC_URL)

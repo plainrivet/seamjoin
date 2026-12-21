@@ -22,7 +22,7 @@ from typing import Any
 
 import psycopg2  # type: ignore[import-untyped]
 import pytest
-from deployment import DEMO, demo_config
+from deployment import demo_config, hubspot_only
 from mcp import Client
 from testdb import ADMIN_URL, MCP, SYNC, url
 
@@ -116,7 +116,7 @@ def test_no_canary_leaves_through_logs_errors_audit_or_answers(
         ("SEAMJOIN_HUBSPOT_TOKEN", TOKEN),
         ("SEAMJOIN_HUBSPOT_BASE_URL", base),
         ("SEAMJOIN_PIPELINES_DIR", config.pipelines_dir or ""),
-        ("SEAMJOIN_DEPLOYMENT", str(DEMO)),
+        ("SEAMJOIN_DEPLOYMENT", str(hubspot_only())),
     ):
         monkeypatch.setenv(name, value)
     import dlt

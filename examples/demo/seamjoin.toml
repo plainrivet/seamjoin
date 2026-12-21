@@ -1,5 +1,5 @@
-# The demo deployment: the emulated HubSpot of src/seamjoin/demo. A client's folder has the same
-# shape: this file, translate/*.sql (views in `core`, built after each source's own translation),
+# The demo deployment: the emulated HubSpot and the demo bookings database (src/seamjoin/demo).
+# A client's folder has the same shape: this file, translate/*.sql (views in `core`, built after each source's own translation),
 # and a .env that .gitignore excludes. Secrets are never written here: only the names of the
 # environment variables that hold them.
 
@@ -24,3 +24,15 @@ pipeline = "text"
 hubspot_owner_id = "text"
 createdate = "time"
 hs_lastmodifieddate = "time"
+
+# The bookings database of the demo company (build it: README). Only the columns the questions
+# and the matching of people need are read: `address` (a home address) and the creation time are
+# not. Personal data that is kept: client_name, and phone and email (the matching key). Raw holds
+# them in plain text; the MCP role cannot read raw or core.
+[postgres]
+url_env = "SEAMJOIN_BOOKINGS_URL"
+
+[postgres.visits]
+key = "id"
+changed = "changed_at"
+columns = ["client_name", "phone", "email", "starts_at", "type", "status"]
