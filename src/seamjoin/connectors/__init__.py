@@ -6,9 +6,9 @@ from types import ModuleType
 from typing import Any
 
 from seamjoin.config import ConfigError
-from seamjoin.connectors import hubspot
+from seamjoin.connectors import hubspot, postgres
 
-CONNECTORS: tuple[ModuleType, ...] = (hubspot,)
+CONNECTORS: tuple[ModuleType, ...] = (hubspot, postgres)
 
 
 def configured(settings: dict[str, Any]) -> list[ModuleType]:
