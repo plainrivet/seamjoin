@@ -155,7 +155,9 @@ def test_the_key_of_a_phone_text(scratch: Any) -> None:
     visits = [(n, text, None) for n, (text, _) in enumerate(KEYS, 1)]
     load(scratch, [], visits)
     with scratch.cursor() as cur:
-        cur.execute("SELECT visit_id::int, key FROM core.match_keys WHERE visit_id IS NOT NULL")
+        cur.execute(
+            "SELECT visit_id::int, coalesce(phone_key, email_key) FROM core.match_keys WHERE visit_id IS NOT NULL"
+        )
         got = dict(cur.fetchall())
     assert got == {n: key for n, (_, key) in enumerate(KEYS, 1)}
 
@@ -182,7 +184,9 @@ EMAIL_KEYS = [
 def test_the_key_of_an_email_text(scratch: Any) -> None:
     load(scratch, [], [(n, None, text) for n, (text, _) in enumerate(EMAIL_KEYS, 1)])
     with scratch.cursor() as cur:
-        cur.execute("SELECT visit_id::int, key FROM core.match_keys WHERE visit_id IS NOT NULL")
+        cur.execute(
+            "SELECT visit_id::int, coalesce(phone_key, email_key) FROM core.match_keys WHERE visit_id IS NOT NULL"
+        )
         got = dict(cur.fetchall())
     assert got == {n: key for n, (_, key) in enumerate(EMAIL_KEYS, 1)}
 
@@ -191,7 +195,9 @@ def test_a_phone_that_gives_a_key_wins_over_the_email(scratch: Any) -> None:
     # a text that is not a phone gives way to the email; a phone does not, whatever the email
     load(scratch, [], [(1, "050 123 45 67", "a@x.org"), (2, "ext 12", "a@x.org"), (3, None, None)])
     with scratch.cursor() as cur:
-        cur.execute("SELECT visit_id::int, key FROM core.match_keys WHERE visit_id IS NOT NULL")
+        cur.execute(
+            "SELECT visit_id::int, coalesce(phone_key, email_key) FROM core.match_keys WHERE visit_id IS NOT NULL"
+        )
         assert dict(cur.fetchall()) == {1: "phone:+380501234567", 2: "email:a@x.org", 3: None}
 
 
@@ -260,13 +266,40 @@ def test_email_with_other_case_and_spaces_is_one_client(scratch: Any) -> None:
     assert got == [(1, 1, "ann", "unambiguous")]
 
 
-def test_a_visit_with_a_phone_and_a_contact_with_only_the_email_do_not_meet(scratch: Any) -> None:
+def test_a_visit_with_a_phone_does_not_meet_a_contact_with_only_the_email(scratch: Any) -> None:
     # the phone is the key, also when nothing matches it: the email is not tried next
     got = links(scratch, [("ann", None, "a@x.org")], [(1, "0501234567", "a@x.org")])
     assert got == [(1, 1, None, "none")]
-    # and the other way: the contact has a phone, the visit only the email
-    got = links(scratch, [("ann", "0501234567", "a@x.org")], [(1, None, "a@x.org")])
-    assert got == [(1, 1, None, "none")]
+
+
+def test_a_visit_without_a_phone_finds_a_contact_with_both_by_the_email(scratch: Any) -> None:
+    ann: Person = ("ann", "0501234567", "a@x.org")
+    assert links(scratch, [ann], [(1, None, "a@x.org")]) == [(1, 1, "ann", "unambiguous")]
+    # her visits by phone and by email are one client; the phone is not hers in the last one
+    visits: list[Visit] = [
+        (4, None, "A@x.org"),
+        (2, "+380501234567", None),
+        (3, "ext 12", "a@x.org"),
+        (9, "0507654321", "a@x.org"),
+    ]
+    assert links(scratch, [ann], visits) == [
+        (2, 2, "ann", "unambiguous"),
+        (3, 2, "ann", "unambiguous"),
+        (4, 2, "ann", "unambiguous"),
+        (9, 9, None, "none"),
+    ]
+    # without the contact nothing says they are one person
+    assert links(scratch, [], visits[:2]) == [(2, 2, None, "none"), (4, 4, None, "none")]
+
+
+def test_an_email_two_contacts_share_is_ambiguous_also_when_they_have_phones(scratch: Any) -> None:
+    people: list[Person] = [("ann", "0501234567", "a@x.org"), ("bob", None, "a@x.org")]
+    got = links(scratch, people, [(1, None, "a@x.org"), (2, "0501234567", None)])
+    assert got == [
+        (1, 1, "ann", "ambiguous"),
+        (1, 1, "bob", "ambiguous"),
+        (2, 2, "ann", "unambiguous"),  # by the phone she is the only one
+    ]
 
 
 def test_the_phone_decides_when_both_sides_have_both(scratch: Any) -> None:

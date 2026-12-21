@@ -2,7 +2,8 @@
 -- core.visits (visit_id, phone, email), so it is built only for a deployment that configures both
 -- HubSpot and Postgres; the rules are in core.match_keys below, written once for both sides.
 
--- The key of a person: the phone in international form, else the e-mail; never a name.
+-- The keys of a person: the phone in international form and the e-mail; never a name. A visit is
+-- looked up by its phone, or by its e-mail when it has no phone; a contact is found by either.
 --
 -- Both texts first lose what a copied text carries unseen: other spaces become a plain space,
 -- two other dashes a plain one, zero-width and direction marks go (the ones in the list below).
@@ -18,26 +19,26 @@
 -- Anything else is not a phone and gives no key from the phone: letters (an extension such as
 -- `ext 12`), another symbol, a `+` inside, too few or too many digits, nine digits with no
 -- prefix; also one digit repeated (0000000000), which people type for "no phone".
--- A phone that gives a key wins: an e-mail is read only when the phone gives none, also when no
--- contact has that phone.
+-- A visit's phone that gives a key wins: its e-mail is used only when the phone gives none, not
+-- when no contact has that phone.
 --
 -- E-mail: trimmed, lower case (by the database's locale), one `@` with text on both sides and no
 -- space; anything else ("none", "n/a") gives no key, because such texts would join every visit
 -- that has them.
 --
 -- Where this joins two people or misses one:
---   * people who share a phone or an e-mail (a family, an office) are one client: names are not
---     compared;
+--   * people who share a phone or an e-mail (a family, an office) are one client when at most one
+--     of them is a contact: names are not compared;
 --   * a placeholder that looks real (no@email.com, +1234567890) is a key like any other: a
 --     deployment whose staff type one turns it into NULL in its translate/*.sql;
 --   * a foreign number in its national form with 0 and nine digits (0612345678) is read as
 --     Ukrainian;
---   * a visit with only the e-mail of a contact that has a phone finds no contact, and is a
---     client apart from the visits with that phone.
+--   * visits of one person, some with the phone and some with only the e-mail, are one client
+--     only through a contact that has both; without one they are two.
 CREATE VIEW core.match_keys AS
 SELECT s.person_id, s.visit_id,
-       coalesce(CASE WHEN n.number !~ '^(380)?([0-9])\2*$' THEN 'phone:+' || n.number END,
-                'email:' || e.address) AS key
+       CASE WHEN n.number !~ '^(380)?([0-9])\2*$' THEN 'phone:+' || n.number END AS phone_key,
+       'email:' || e.address AS email_key
 FROM (SELECT o.person_id, o.visit_id,
              translate(o.phone, c.unseen, c.plain) AS phone,
              translate(o.email, c.unseen, c.plain) AS email
@@ -72,10 +73,10 @@ CROSS JOIN LATERAL (
 
 -- One row per visit and candidate contact, and one row for a visit with no candidate.
 --   visit_id    as text, whatever type the source has.
---   client_id   the client: the lowest id of the visits that have the same key, shorter ids first
---               so that numbers keep their order (a visit with no key is a client of its own: its
---               own id). A client is found by this, with or without a contact. It changes when
---               that visit is deleted.
+--   client_id   the client: the lowest id of its visits, shorter ids first so that numbers keep
+--               their order. Its visits are those of one unambiguous contact, else those with the
+--               same key; a visit with no key is a client of its own. It changes when that visit
+--               is deleted.
 --   person_id   the contact (core.people), NULL for state `none`.
 --   state       unambiguous: exactly one contact has the key, for any number of visits;
 --               ambiguous: two or more do, one row per candidate, none chosen;
@@ -83,20 +84,24 @@ CROSS JOIN LATERAL (
 CREATE VIEW core.person_links AS
 WITH contacts AS (
     SELECT person_id, key, count(*) OVER (PARTITION BY key) AS candidates
-    FROM core.match_keys
-    WHERE person_id IS NOT NULL
+    FROM (SELECT person_id, phone_key AS key FROM core.match_keys
+          UNION ALL
+          SELECT person_id, email_key FROM core.match_keys) k
+    WHERE person_id IS NOT NULL AND key IS NOT NULL
 ),
-visits AS (
-    SELECT visit_id, key,
-           CASE WHEN key IS NULL THEN visit_id
-                ELSE first_value(visit_id)
-                     OVER (PARTITION BY key ORDER BY length(visit_id), visit_id) END AS client_id
-    FROM core.match_keys
-    WHERE visit_id IS NOT NULL
+links AS (
+    SELECT v.visit_id, v.key, c.person_id,
+           CASE WHEN c.person_id IS NULL THEN 'none'
+                WHEN c.candidates = 1 THEN 'unambiguous'
+                ELSE 'ambiguous' END AS state
+    FROM (SELECT visit_id, coalesce(phone_key, email_key) AS key
+          FROM core.match_keys WHERE visit_id IS NOT NULL) v
+    LEFT JOIN contacts c ON c.key = v.key
 )
-SELECT v.visit_id, v.client_id, c.person_id,
-       CASE WHEN c.person_id IS NULL THEN 'none'
-            WHEN c.candidates = 1 THEN 'unambiguous'
-            ELSE 'ambiguous' END AS state
-FROM visits v
-LEFT JOIN contacts c ON c.key = v.key;
+SELECT visit_id,
+       first_value(visit_id) OVER (
+           PARTITION BY CASE WHEN state = 'unambiguous' THEN 'contact:' || person_id
+                             ELSE coalesce(key, 'visit:' || visit_id) END
+           ORDER BY length(visit_id), visit_id) AS client_id,
+       person_id, state
+FROM links;

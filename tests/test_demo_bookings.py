@@ -80,11 +80,15 @@ def kyiv_days_before(now: datetime, days: int) -> datetime:
     return (now.astimezone(KYIV) - timedelta(days=days)).astimezone(UTC)
 
 
+def contact_keys(c: Contact) -> list[str]:
+    """A contact is found by its phone and by its e-mail; a visit has one key: phone, else e-mail."""
+    return [k for k in (key(c.phone, None), key(None, c.email)) if k]
+
+
 def contacts_by_key(company: Company) -> dict[str, list[Contact]]:
     found: dict[str, list[Contact]] = defaultdict(list)
     for c in company.contacts:
-        k = key(c.phone, c.email)
-        if k:
+        for k in contact_keys(c):
             found[k].append(c)
     return found
 
@@ -147,10 +151,10 @@ def last_inspections(company: Company, visits: list[Visit]) -> dict[str, datetim
     found = {}
     for d in company.deals:
         contact = next(c for c in company.contacts if c.id == d.contact_id)
-        k = key(contact.phone, contact.email)
-        if d.archived or d.stage not in ("inspection", "estimate") or k is None:
+        if d.archived or d.stage not in ("inspection", "estimate"):
             continue
-        if len(owners[k]) == 1 and k in people and (last := last_done(people[k], "inspection")):
+        mine = [k for k in contact_keys(contact) if len(owners[k]) == 1 and k in people]
+        if last := last_done([v for k in mine for v in people[k]], "inspection"):
             found[d.id] = last
     return found
 
@@ -496,6 +500,12 @@ def test_matching_truth_equals_the_key_rule_over_records(
     assert truth["ambiguous"] == ambiguous
     assert truth["none"] == sorted(none)
     assert unambiguous and ambiguous and none
+    # the data has a client known by e-mail only whose contact also has a phone
+    with_phone = {c.id for c in company.contacts if c.phone}
+    assert any(
+        not c[0]["phone"] and unambiguous.get(str(ref(c))) in with_phone
+        for c in clients(data["visits"])
+    )
     assert len(unambiguous) + len(ambiguous) + len(none) == len(clients(data["visits"]))
 
 

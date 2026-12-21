@@ -480,11 +480,12 @@ def _others(ctx: Ctx) -> None:
     """Clients that must not qualify for anything, and the canaries."""
     rng: random.Random = ctx["rng"]
     we, now = ctx["week"][1], ctx["now"]
-    # The e-mail of a contact that is keyed by its phone: no match (the key is the phone).
-    # The second also has a phone nobody has: the phone wins over the e-mail, so no match either.
+    # The e-mail of a contact that also has a phone: a visit without a phone is matched by it.
+    # The second client also has a phone nobody has: the phone wins over the e-mail, so no match.
     for i, c in enumerate(_take(ctx, "mail_of_phone_contact", "both", 2)):
         phone = _unknown_phone(ctx) if i else None
-        tag = _new_client(ctx, (c.first_name, c.last_name), phone, c.email, "none", [])
+        match, contacts = ("none", []) if phone else ("unambiguous", [c.id])
+        tag = _new_client(ctx, (c.first_name, c.last_name), phone, c.email, match, contacts)
         _add(ctx, tag, _ago(ctx, 75 + 5 * i), "installation", "done")
     # A few clients that must not qualify for anything.
     for c in _take(ctx, "filler_no_deal", "no_deal", 4):
