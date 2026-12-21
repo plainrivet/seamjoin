@@ -940,7 +940,7 @@ def test_an_interrupted_load_is_loaded_by_the_next_sync(
         0,
         [],
         False,
-        "PipelineStepFailed",
+        "SyncFailed",
     )
     conn.cursor().execute("ALTER TABLE raw.postgres_visits DROP CONSTRAINT refuse")
     runs = run(config, at_ms=LATER_MS + 2)

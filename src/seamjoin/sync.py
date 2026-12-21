@@ -12,11 +12,13 @@ from typing import Any
 
 import dlt
 import psycopg2  # type: ignore[import-untyped]  # no stubs: not downloading types-psycopg2
+from dlt.pipeline.exceptions import PipelineStepFailed
 
 from seamjoin import layers
 from seamjoin.config import Config, ConfigError, add_env_file, load
 from seamjoin.connectors import configured
 from seamjoin.meta import Run, ensure_schema, record
+from seamjoin.pgerrors import reason
 
 # HubSpot says new and changed records may take "a few moments" to reach search; the upper
 # bound stays this far behind this machine's clock (an estimate). A record that reaches search
@@ -28,6 +30,11 @@ LOCK = "meta.sync_lock"  # an empty table: its lock marks a running sync
 REFUSED = "sync"  # meta.sync_runs.object of a refused sync's row; business.freshness skips it
 
 
+class SyncFailed(Exception):
+    """Postgres refused something. Says what and where, never quoting a row: Postgres's own text
+    may hold a person's name, phone and e-mail."""
+
+
 class SyncAlreadyRunning(Exception):
     """Another sync holds the lock (an overlapping cron run): this one did not start."""
 
@@ -35,6 +42,15 @@ class SyncAlreadyRunning(Exception):
 def run(config: Config, *, now_ms: int | None = None, **clients: Any) -> list[Run]:
     """`clients`: ready clients a connector uses instead of building its own (tests); each
     connector names the keyword it reads."""
+    try:
+        return _run_all(config, now_ms, clients)
+    except psycopg2.Error as e:
+        if e.pgcode is None and isinstance(e, psycopg2.OperationalError):
+            raise psycopg2.OperationalError(reason(e)) from None  # the command line reads the class
+        raise SyncFailed(reason(e)) from None
+
+
+def _run_all(config: Config, now_ms: int | None, clients: dict[str, Any]) -> list[Run]:
     connectors = configured(config.settings)
     for connector in connectors:  # a configuration error stops the sync before meta is written
         connector.check(config)
@@ -81,7 +97,7 @@ def run(config: Config, *, now_ms: int | None = None, **clients: Any) -> list[Ru
         except ConfigError as e:  # the exit code is the same; the operator learns the load is done
             raise ConfigError(
                 f"the data was loaded, but the views or questions need a fix: {e}"
-            ) from e
+            ) from None
         return runs
     finally:
         guard.close()
@@ -98,13 +114,28 @@ def _loader(name: str, config: Config, options: dict[str, Any]) -> Any:
         **options,
     )
     if pipeline.has_pending_data:
-        pipeline.run()
+        _load(pipeline)
 
     def load(resources: list[Any]) -> None:
-        pipeline.run(resources)
+        _load(pipeline, resources)
         _delete_loaded_files(pipeline)
 
     return load
+
+
+def _load(pipeline: Any, *resources: Any) -> None:
+    try:
+        pipeline.run(*resources)
+    except PipelineStepFailed as e:
+        if e.step not in ("normalize", "load"):
+            raise  # reading the source: the connectors' own errors, written without a row's value
+        cause: BaseException = e
+        while not isinstance(cause, psycopg2.Error) and cause.__cause__:
+            cause = cause.__cause__
+        why = reason(cause) if isinstance(cause, psycopg2.Error) else type(cause).__name__
+        raise SyncFailed(
+            f"{e.step} into raw failed: {why}; the next sync tries the same data again"
+        ) from None
 
 
 def _lock(db_url: str) -> Any:

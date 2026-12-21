@@ -788,7 +788,7 @@ def test_a_deployment_with_one_source_builds_no_matching() -> None:
 
     names = list(
         layers.sql_texts(
-            load_config({"SEAMJOIN_DEPLOYMENT": str(hubspot_only()), "SEAMJOIN_DB_URL": "x"})
+            load_config({"SEAMJOIN_DEPLOYMENT": str(hubspot_only()), "SEAMJOIN_DB_URL": SYNC_URL})
         )
     )
     assert names == ["hubspot", "business"]

@@ -6,3 +6,7 @@ import os
 # but the sources and the client's database. Set on import, before any dlt pipeline reads its
 # settings; it overrides the user's own dlt setting, whatever it was.
 os.environ["RUNTIME__DLTHUB_TELEMETRY"] = "false"
+
+# dlt prints a refused load with Postgres's text, which quotes the refused row: a person's name,
+# phone and e-mail. seamjoin raises its own error without them (sync.SyncFailed).
+os.environ["RUNTIME__LOG_LEVEL"] = "CRITICAL"

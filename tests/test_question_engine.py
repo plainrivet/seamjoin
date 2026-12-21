@@ -467,7 +467,9 @@ def test_a_view_part_that_fails_with_a_data_error_is_named_too(
     sql = f"SELECT 1 / 0;\n{SQL}"
     c = psycopg2.connect(SYNC_URL)
     try:
-        with pytest.raises(ConfigError, match=r"^questions/other_things\.sql: division by zero$"):
+        with pytest.raises(
+            ConfigError, match=r"^questions/other_things\.sql: DivisionByZero, code 22012$"
+        ):
             layers.build(
                 c,
                 layers.sql_texts(
@@ -523,6 +525,7 @@ def test_the_sync_runs_every_select_and_refuses_a_wrong_one_naming_the_file(
     with pytest.raises(ConfigError, match=rf"^{LOADED}questions/other_things{match}") as e:
         run(replace(config, deployment=folder), SYNC_AT + timedelta(hours=1))
     assert "\n" not in str(e.value)
+    assert e.value.__suppress_context__  # a traceback does not print Postgres's own text
     assert rows(ADMIN_URL, "SELECT count(*) FROM raw.hubspot_deals")[0][0] > 0  # the data is in
 
 
@@ -677,6 +680,11 @@ def test_a_parameter_in_a_column_position_is_a_constant_that_nothing_detects(
         ("CREATE VIEW core.mine AS SELECT 1 AS one;", "core.mine"),
         ("CREATE TABLE business.mine (one int);", "business.mine"),
         ("CREATE VIEW raw.mine AS SELECT 1 AS one;", "raw.mine"),
+        # it would let the MCP role read raw with the sync role's rights
+        (
+            "CREATE FUNCTION business.mine() RETURNS int SECURITY DEFINER LANGUAGE sql AS 'SELECT 1';",
+            r"business.mine\(\)",
+        ),
     ],
 )
 def test_question_sql_may_create_views_in_business_only(

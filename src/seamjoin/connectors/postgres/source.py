@@ -24,7 +24,7 @@ renamed while a sync runs.
 """
 
 from collections.abc import Iterator
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime
 from typing import Any
 
@@ -32,6 +32,7 @@ import psycopg2  # type: ignore[import-untyped]
 from psycopg2 import sql
 
 from seamjoin.connectors.postgres.settings import Table
+from seamjoin.pgerrors import reason
 
 STATEMENT_TIMEOUT_MS = 120_000  # an estimate: one page or the id list of a table, not measured
 IDLE_TIMEOUT_MS = 60_000  # nothing here sits idle in a transaction; a guard against a leak
@@ -119,6 +120,20 @@ class Source:
                 found[t.name] = _check_table(t, columns)
         return found
 
+    @contextmanager
+    def _reading(self, t: Table) -> Iterator[Any]:
+        """A cursor on the source. A value the driver cannot read is quoted in its error, so the
+        error raised here is the sync's own."""
+        with closing(self.connect()) as conn, conn.cursor() as cur:
+            try:
+                yield cur
+            except psycopg2.Error as e:
+                raise SyncError(f"postgres table {t.name}: cannot read: {reason(e)}") from None
+            except ValueError:
+                raise SyncError(
+                    f"postgres table {t.name}: cannot read: a value the driver cannot convert"
+                ) from None
+
     def rows(
         self, t: Table, start: datetime | None, upper: datetime
     ) -> Iterator[list[dict[str, Any]]]:
@@ -129,7 +144,7 @@ class Source:
         changed, key = sql.Identifier(t.changed), sql.Identifier(t.key)
         cols = sql.SQL(", ").join(sql.Identifier(c) for c in t.read)
         last: dict[str, Any] | None = None
-        with closing(self.connect()) as conn, conn.cursor() as cur:
+        with self._reading(t) as cur:
             while True:
                 where, args = [sql.SQL("{} < %s").format(changed)], [upper]
                 if last is not None:
@@ -156,7 +171,7 @@ class Source:
         query = sql.SQL("SELECT {}, {} FROM {}").format(
             sql.Identifier(t.key), sql.Identifier(t.changed), sql.Identifier(t.name)
         )
-        with closing(self.connect()) as conn, conn.cursor() as cur:
+        with self._reading(t) as cur:
             cur.execute(query)
             return dict(cur.fetchall())
 

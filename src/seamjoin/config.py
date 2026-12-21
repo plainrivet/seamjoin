@@ -14,6 +14,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import psycopg2  # type: ignore[import-untyped]
+from psycopg2.extensions import parse_dsn  # type: ignore[import-untyped]
+
 FOLDER = "SEAMJOIN_DEPLOYMENT"
 NO_FOLDER = f"no deployment folder: pass --deployment <folder> or set {FOLDER}"
 
@@ -117,6 +120,12 @@ def load(env: Mapping[str, str]) -> Config:
     deployment = folder(env)
     if not env.get("SEAMJOIN_DB_URL", "").strip():
         raise ConfigError("missing setting: SEAMJOIN_DB_URL")
+    try:
+        parse_dsn(env["SEAMJOIN_DB_URL"].strip())
+    except psycopg2.Error:  # its text may quote a piece of the password
+        raise ConfigError(
+            "SEAMJOIN_DB_URL is not a valid Postgres URL (in a password, write % as %25, / as %2F, @ as %40)"
+        ) from None
     settings = read_settings(deployment)
     names = named(settings)
     return Config(

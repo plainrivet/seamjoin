@@ -5,23 +5,29 @@ tests/testdb.py), both created by `seamjoin.roles.setup` here. Oracles: the seed
 and a reference query written directly on raw.
 """
 
+import os
+import secrets
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import psycopg2  # type: ignore[import-untyped]
 import pytest
-from deployment import demo_config, hubspot_only
-from psycopg2 import errors
-from testdb import ADMIN_URL, MCP, SYNC, url
+from deployment import DEMO, demo_config, hubspot_only
+from psycopg2 import errors, sql
+from testdb import ADMIN_URL, MAINTENANCE_URL, MCP, SYNC, url
 
 from seamjoin import layers, sync
-from seamjoin.config import Config
+from seamjoin.config import Config, ConfigError
+from seamjoin.config import load as load_config
 from seamjoin.connectors.hubspot import HubSpot
+from seamjoin.demo import bookings_db
+from seamjoin.demo.bookings import generate as generate_visits
 from seamjoin.demo.company import OPEN_STAGES, generate
 from seamjoin.demo.hubspot import HubSpotState, serve
-from seamjoin.roles import setup
+from seamjoin.roles import SCHEMAS, setup
 
 pytestmark = pytest.mark.db
 
@@ -175,11 +181,9 @@ def test_a_stage_hubspot_no_longer_lists_counts_as_open(config: Config, admin: A
     ) == [(None,)]
 
 
+# Reads of other schemas are not listed: test_mcp_role_is_refused_everywhere_but_business reads
+# every table and view in the catalog. These are writes and the rest, tried as statements.
 DENIED = [
-    "SELECT 1 FROM core.deals",
-    "SELECT 1 FROM core.people",
-    "SELECT 1 FROM raw.hubspot_contacts",
-    "SELECT 1 FROM meta.sync_runs",
     "DELETE FROM business.open_deals",
     "CREATE VIEW business.x AS SELECT 1",
     f"SET ROLE {SYNC}",
@@ -196,6 +200,107 @@ def test_mcp_role_cannot(config: Config, statement: str) -> None:
     run(config, SYNC_AT + timedelta(hours=1))  # views rebuilt: grants must survive
     with pytest.raises((errors.InsufficientPrivilege, errors.ObjectNotInPrerequisiteState)):
         rows(MCP_URL, statement)
+
+
+SEAMJOIN_RELATIONS = """
+SELECT n.nspname, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') AND left(n.nspname, 3) <> 'pg_'
+  AND n.nspname <> 'information_schema' AND (n.nspname = 'business') = %s
+ORDER BY 1, 2
+"""
+# One row per relation and right the role holds: the table's own, or on any of its columns.
+HELD_RIGHTS = """
+SELECT n.nspname || '.' || c.relname, p FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+CROSS JOIN unnest(%s) AS p
+WHERE c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S') AND left(n.nspname, 3) <> 'pg_'
+  AND n.nspname <> 'information_schema' AND (n.nspname = 'business') = %s
+  AND (has_table_privilege(%s, c.oid, p) OR CASE WHEN p IN ('SELECT', 'INSERT', 'UPDATE', 'REFERENCES')
+       THEN has_any_column_privilege(%s, c.oid, p) ELSE false END)
+ORDER BY 1, 2
+"""
+WRITES = ["INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER"]
+
+
+@pytest.fixture
+def both_sources(admin: Any, tmp_path: Path) -> Iterator[None]:
+    """The demo folder with HubSpot and a bookings database of this session's, synced twice."""
+    name = f"seamjoin_t_{os.getpid()}_{secrets.token_hex(3)}"
+    bookings_db.create_database(MAINTENANCE_URL, name)
+    bookings_url = bookings_db.database_url(MAINTENANCE_URL, name)
+    bookings_db.load_visits(bookings_url, generate_visits(1, NOW)["visits"])
+    config = load_config(
+        {
+            "SEAMJOIN_DEPLOYMENT": str(DEMO),
+            "SEAMJOIN_DB_URL": SYNC_URL,
+            "SEAMJOIN_HUBSPOT_TOKEN": TOKEN,
+            "SEAMJOIN_PIPELINES_DIR": str(tmp_path / "dlt"),
+            "SEAMJOIN_BOOKINGS_URL": bookings_url,
+        }
+    )
+    try:
+        with serve(HubSpotState.from_company(COMPANY, NOW), TOKEN) as base:
+            config = replace(config, env={**config.env, "SEAMJOIN_HUBSPOT_BASE_URL": base})
+            for at in (SYNC_AT, SYNC_AT + timedelta(hours=1)):  # views rebuilt: grants must survive
+                run(config, at)
+        yield
+    finally:
+        drop = psycopg2.connect(MAINTENANCE_URL)
+        drop.autocommit = True
+        with drop.cursor() as cur:
+            cur.execute(
+                sql.SQL("DROP DATABASE IF EXISTS {} WITH (FORCE)").format(sql.Identifier(name))
+            )
+        drop.close()
+
+
+def test_mcp_role_is_refused_everywhere_but_business(both_sources: None, admin: Any) -> None:
+    # The list comes from the catalog, not from a file: a table added later is covered at once.
+    # pg_class, not information_schema.tables, which leaves materialized views out (and shows
+    # only what the asking role may use).
+    with admin.cursor() as cur:
+        cur.execute(SEAMJOIN_RELATIONS, (False,))
+        elsewhere = [f"{schema}.{name}" for schema, name in cur.fetchall()]
+        cur.execute(SEAMJOIN_RELATIONS, (True,))
+        business = [f"business.{name}" for _, name in cur.fetchall()]
+    assert elsewhere, "the catalog list is empty"
+    for known in ("raw.hubspot_deals", "raw.postgres_visits", "core.deals", "core.visits",
+                  "meta.sync_runs"):  # fmt: skip
+        assert known in elsewhere
+    assert "business.open_deals" in business and "business.freshness" in business
+
+    for relation in elsewhere:  # a real read, as the role: the statement is refused
+        with pytest.raises(errors.InsufficientPrivilege):
+            rows(MCP_URL, f"SELECT * FROM {relation} LIMIT 0")
+    # Rights, one row per right held. The read above also stops at a schema without USAGE, so the
+    # table's own rights are asked here: a grant on a table of core would pass the read.
+    rights = ["SELECT", *WRITES]
+    with admin.cursor() as cur:
+        cur.execute(HELD_RIGHTS, (rights, False, MCP, MCP))
+        assert cur.fetchall() == []
+        cur.execute(HELD_RIGHTS, (WRITES, True, MCP, MCP))
+        assert cur.fetchall() == []  # nothing of business may be written, in whole or by column
+        cur.execute(  # the schemas themselves: only business may be used, none created in
+            "SELECT nspname, has_schema_privilege(%s, oid, 'USAGE'),"
+            " has_schema_privilege(%s, oid, 'CREATE') FROM pg_namespace WHERE nspname = ANY(%s)",
+            (MCP, MCP, list(SCHEMAS)),
+        )
+        held = {name: (usage, create) for name, usage, create in cur.fetchall()}
+        assert held == {name: (name == "business", False) for name in SCHEMAS}
+        # a function with its owner's rights could read raw for the role: there is none
+        cur.execute(
+            "SELECT p.oid::regprocedure::text FROM pg_proc p"
+            " JOIN pg_namespace n ON n.oid = p.pronamespace WHERE n.nspname = ANY(%s)",
+            (list(SCHEMAS),),
+        )
+        assert cur.fetchall() == []
+
+    # The control: the same role reads every view of business, and the checks above are not
+    # refusing everything
+    for relation in business:
+        assert rows(MCP_URL, f"SELECT * FROM {relation} LIMIT 0") == []
+        with admin.cursor() as cur:
+            cur.execute("SELECT has_table_privilege(%s, %s, 'SELECT')", (MCP, relation))
+            assert cur.fetchone() == (True,)
 
 
 def test_mcp_role_cannot_take_the_sync_lock(config: Config) -> None:
@@ -380,6 +485,7 @@ def test_status_shows_each_source_the_refusal_and_what_is_not_stored(
         ("CREATE VIEW business.mine AS SELECT 1 AS one;", "business.mine"),
         ("CREATE TABLE core.mine (one int);", "core.mine"),
         ("CREATE VIEW raw.mine AS SELECT 1 AS one;", "raw.mine"),
+        ("CREATE FUNCTION core.mine() RETURNS int LANGUAGE sql AS 'SELECT 1';", r"core.mine\(\)"),
     ],
 )
 def test_translate_sql_may_create_views_in_core_only(
@@ -387,8 +493,6 @@ def test_translate_sql_may_create_views_in_core_only(
 ) -> None:
     import shutil
     from dataclasses import replace
-
-    from seamjoin.config import ConfigError
 
     run(config)
     before = rows(SYNC_URL, VIEWDEFS)
@@ -403,3 +507,28 @@ def test_translate_sql_may_create_views_in_core_only(
     finally:
         c.close()
     assert rows(SYNC_URL, VIEWDEFS) == before  # the old views stay
+
+
+def test_a_function_replaced_by_a_file_and_a_file_that_fails_are_named(config: Config) -> None:
+    run(config)
+    c = psycopg2.connect(SYNC_URL)
+    make = "CREATE OR REPLACE FUNCTION core.there() RETURNS int LANGUAGE sql {} AS 'SELECT 1'"
+    try:
+        with c.cursor() as cur:
+            cur.execute(make.format(""))
+        c.commit()
+        for text, says in (
+            (
+                make.format("SECURITY DEFINER"),
+                r"mine\.sql changed or dropped \['core\.there\(\)'\]",
+            ),
+            ("CREATE VIEW core.mine AS SELECT * FROM raw.nope", 'mine.sql: relation "raw.nope"'),
+        ):
+            with pytest.raises(ConfigError, match=says):
+                layers.build(c, {**layers.sql_texts(config), "translate/mine.sql": text})
+            c.rollback()
+    finally:
+        with c.cursor() as cur:
+            cur.execute("DROP FUNCTION IF EXISTS core.there()")
+        c.commit()
+        c.close()
