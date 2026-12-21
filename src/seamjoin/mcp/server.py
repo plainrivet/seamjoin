@@ -8,7 +8,7 @@ The question files are checked as the server starts (not their SQL: the sync run
 file stops it with one line naming the file. The tools read only the views of `business` with the seamjoin_mcp role
 (SEAMJOIN_MCP_DB_URL); the role, not this code, decides what is readable. Each
 connection sets its own statement_timeout and read-only mode, so a role default someone changed
-does not lift them.
+does not lift them. The session's time zone is the deployment's `timezone` (seamjoin.toml, required): days in a question are days of that clock.
 
 The engine, not the question file, adds to every answer "data as of" (the earliest of the latest
 syncs that finished their check, over the question's sources) and a warning as its first field
@@ -33,7 +33,7 @@ import sys
 import time
 import unicodedata
 from collections.abc import Callable, Sequence
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -43,7 +43,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field, create_model
 
-from seamjoin.config import ConfigError, add_env_file, folder, read_settings
+from seamjoin.config import ConfigError, add_env_file, folder, read_settings, timezone
 from seamjoin.questions import Column, Question, Source, load
 
 NO_SYNC = "No sync has finished yet, so there is no data. Run the sync first."
@@ -111,12 +111,15 @@ PY_TYPES: dict[str, Any] = {"text": str, "integer": int, "time": datetime, "text
 
 
 def _clean_value(value: Any) -> Any:
+    if isinstance(value, datetime) and value.tzinfo is not None:
+        return value.astimezone(UTC)  # the session's zone is for day arithmetic; answers say UTC
     if isinstance(value, list):
         return [_clean_str(v) for v in value]
     return _clean_str(value)
 
 
-def connect() -> Any:
+def connect(zone: str = "UTC") -> Any:
+    """`zone`: the business time zone (seamjoin.toml `timezone`), already checked by config."""
     return psycopg2.connect(
         os.environ["SEAMJOIN_MCP_DB_URL"],
         connect_timeout=5,
@@ -124,7 +127,7 @@ def connect() -> Any:
             f"-c statement_timeout={STATEMENT_TIMEOUT} -c default_transaction_read_only=on"
             # one snapshot for the freshness query and the SELECT: no row newer than data_as_of
             r" -c default_transaction_isolation=repeatable\ read"
-            " -c timezone=UTC"  # day arithmetic in UTC: no daylight-saving hour in thresholds
+            f" -c timezone={zone}"  # days are whole days of this zone's clock, daylight saving too
         ),
     )
 
@@ -157,13 +160,15 @@ class QuestionServer(MCPServer):
 
 def build_server(deployment: Path) -> QuestionServer:
     """One tool per question of the deployment folder; ConfigError names the file that is wrong."""
-    questions = load(deployment, read_settings(deployment))
+    settings = read_settings(deployment)
+    zone = timezone(settings)
+    questions = load(deployment, settings)
     if not questions:
         raise ConfigError(f"{deployment / 'questions'}: no question (<name>.sql and <name>.toml)")
     server = QuestionServer("seamjoin", instructions=INSTRUCTIONS)
     for q in questions:
         server.add_tool(
-            _tool(q),
+            _tool(q, zone),
             name=q.name,
             description=q.spec.description,
             annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
@@ -185,7 +190,7 @@ def _model(name: str, fields: list[Column]) -> type[BaseModel]:
     return create_model(name, **made)
 
 
-def _tool(q: Question) -> Callable[..., Any]:
+def _tool(q: Question, zone: str) -> Callable[..., Any]:
     """The function the SDK registers: its signature and annotations are set here from the
     file, so the SDK builds the input schema and validates (type, range) before any query."""
     row_model = _model(q.spec.output.item, list(q.spec.output.fields))
@@ -219,7 +224,7 @@ def _tool(q: Question) -> Callable[..., Any]:
     def tool(**args: int) -> BaseModel:
         started, outcome, rows = time.monotonic(), "ok", 0
         try:
-            answer = _answer(q, args, answer_model, row_model, group_models)
+            answer = _answer(q, args, zone, answer_model, row_model, group_models)
             rows = len(getattr(answer, q.spec.output.rows))
             return answer
         except Misconfigured:
@@ -252,12 +257,13 @@ def _tool(q: Question) -> Callable[..., Any]:
 def _answer(
     q: Question,
     args: dict[str, int],
+    zone: str,
     answer_model: type[BaseModel],
     row_model: type[BaseModel],
     group_models: dict[str, type[BaseModel]],
 ) -> BaseModel:
     names = [f.name for f in q.spec.output.fields]
-    conn = connect()
+    conn = connect(zone)
     try:
         with conn.cursor() as cur:
             try:
@@ -274,7 +280,7 @@ def _answer(
                     else f"No sync has finished yet for {_called(missing)}, so there is no "
                     "data. Run the sync first."
                 )
-            as_of = min(fresh[(s.source, s.object)][0] for s in q.spec.sources)
+            as_of = min(fresh[(s.source, s.object)][0] for s in q.spec.sources).astimezone(UTC)
             try:
                 cur.execute(q.select, {"as_of": as_of, **args})
             except (psycopg2.errors.UndefinedTable, psycopg2.errors.UndefinedColumn) as e:

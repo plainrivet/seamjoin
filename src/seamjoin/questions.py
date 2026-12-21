@@ -6,7 +6,7 @@ cleaning, errors and the audit line, so a file cannot leave them out. There is n
 <name>.sql: `CREATE VIEW business.<x>` statements the sync builds (they may be none), one line
 `-- answer`, then exactly one SELECT, run by the MCP role. It binds `%(as_of)s` (the data time;
 use it or not) and the parameters the .toml declares, as values (a literal percent sign is
-written `%%`; a parameter is not named like a Python keyword).
+written `%%`; a parameter is not named like a Python keyword; no comment after a final `;`).
 <name>.toml: `description` (the tool's description, word for word), `[parameters.<name>]`
 (integer: default, min, max, description), `[[sources]]` (source, object: where freshness comes
 from; name, noun: how a warning calls them), `[output]` (rows: the list's name, item: its model's

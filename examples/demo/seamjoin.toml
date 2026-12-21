@@ -4,6 +4,9 @@
 # .gitignore excludes. Secrets are never written here: only the names of the environment
 # variables that hold them.
 
+# The business time zone: the server counts days on this zone's clock (daylight saving included).
+timezone = "Europe/Kyiv"
+
 [hubspot]
 token_env = "SEAMJOIN_HUBSPOT_TOKEN"
 

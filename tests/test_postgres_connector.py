@@ -131,7 +131,9 @@ def conn(test_database: None) -> Iterator[Any]:
 def deployment(tmp_path: Path, toml: str, translate: str, **env: str) -> Config:
     folder = tmp_path / "deployment"
     (folder / "translate").mkdir(parents=True, exist_ok=True)
-    (folder / "seamjoin.toml").write_text(toml)
+    (folder / "seamjoin.toml").write_text(
+        toml if "timezone" in toml else 'timezone = "UTC"\n' + toml
+    )
     (folder / "translate" / "01.sql").write_text(translate)
     return load(
         {

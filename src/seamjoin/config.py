@@ -8,6 +8,7 @@ only as the names of environment variables), `translate/*.sql`, and a `.env` tha
 
 import re
 import tomllib
+import zoneinfo
 from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -77,15 +78,39 @@ def named(settings: Any) -> set[str]:
     return set()
 
 
+def timezone(settings: dict[str, Any]) -> str:
+    """The business time zone: the top-level `timezone` of seamjoin.toml, an IANA name such as
+    Europe/Kyiv, required (no default: UTC is a choice for the deployment to make). The MCP
+    server counts days in it. Checked here against this machine's zone database only; the sync
+    checks it against Postgres's (seamjoin.layers.check_questions), and a name only the server
+    knows fails there. A key written after a [table] header belongs to that table, so a missing
+    top-level key says where it goes."""
+    name = settings.get("timezone")
+    if name is None:
+        raise ConfigError(
+            "seamjoin.toml: timezone is missing: write it as a line before the first [table], "
+            'such as timezone = "Europe/Kyiv" (after a [table] header it belongs to that table)'
+        )
+    try:
+        if not isinstance(name, str):
+            raise TypeError
+        zoneinfo.ZoneInfo(name)  # refuses anything but a zone file's name: no space, no option
+    except (TypeError, LookupError, ValueError, OSError):  # not found, malformed, a directory
+        raise ConfigError(f"seamjoin.toml: timezone {name!r} is not a known zone name") from None
+    return name
+
+
 def read_settings(deployment: Path) -> dict[str, Any]:
     """The folder's seamjoin.toml as read. The MCP server reads it too, and has no SEAMJOIN_DB_URL."""
     toml = deployment / "seamjoin.toml"
     try:
-        return tomllib.loads(toml.read_text())
+        settings = tomllib.loads(toml.read_text())
     except OSError:
         raise ConfigError(f"cannot read {toml}") from None
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"{toml}: {e}") from None
+    timezone(settings)
+    return settings
 
 
 def load(env: Mapping[str, str]) -> Config:

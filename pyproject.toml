@@ -55,3 +55,4 @@ markers = [
 "tests/test_mcp_server.py" = ["F811"]
 "tests/test_question_engine.py" = ["F811"]
 "tests/test_question_sources.py" = ["F811"]
+"tests/test_timezone.py" = ["F811"]

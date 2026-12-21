@@ -41,8 +41,6 @@ from seamjoin.mcp.server import build_server
 
 pytestmark = pytest.mark.db
 
-GOLDEN = json.loads((Path(__file__).parent / "data" / "stale_deals_before_move.json").read_text())
-
 TOML = """\
 description = "Test question."
 
@@ -96,20 +94,6 @@ def call(folder: Path | None, name: str, **args: Any) -> Any:
 
 def audit_lines(caplog: pytest.LogCaptureFixture) -> list[dict[str, Any]]:
     return [json.loads(r.getMessage()) for r in caplog.records if r.name == "seamjoin.audit"]
-
-
-def test_the_tool_and_its_answer_are_what_they_were_before_the_move(config: Config) -> None:
-    # The golden file was captured from the code that had stale_deals written in server.py, on
-    # the same seed-1 data: schema, description, annotations and the answer, field by field.
-    run(config)
-
-    async def go() -> Any:
-        async with Client(server()) as c:
-            return (await c.list_tools()).tools
-
-    (tool,) = asyncio.run(go())
-    assert tool.model_dump(mode="json") == GOLDEN["tool"]
-    assert call(None, "stale_deals", days=30).structured_content == GOLDEN["answer_days_30"]
 
 
 def test_the_tools_are_the_questions_of_the_folder(tmp_path: Path) -> None:

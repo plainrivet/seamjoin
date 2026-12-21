@@ -6,7 +6,8 @@ reads `core.people` and `core.visits`: it is built only for a deployment that co
 HubSpot and Postgres, so a deployment with one source builds as before), then `business.sql`, then
 the views of `questions/*.sql` by file name (the part before the marker, see seamjoin.questions).
 Translate files may create views in `core` only, question files in `business` only: any other
-relation they create is an error naming it. After the build, on every sync, `check_questions` runs
+relation they create is an error naming it, and so is changing or dropping one built before the
+file, a connector's core view included. After the build, on every sync, `check_questions` runs
 each question's SELECT once (see seamjoin.questions). The sync rebuilds the layers only
 when any of that SQL changed (a new seamjoin version, an edited file in the deployment): the
 hash of every name and text is kept in meta.layers. Views read `raw` live, so a sync that
@@ -27,7 +28,7 @@ from typing import Any
 import psycopg2  # type: ignore[import-untyped]
 
 from seamjoin import questions
-from seamjoin.config import Config, ConfigError
+from seamjoin.config import Config, ConfigError, timezone
 from seamjoin.connectors import configured
 from seamjoin.meta import ensure_schema
 from seamjoin.questions import AS_OF
@@ -130,12 +131,21 @@ def check_questions(conn: Any, config: Config) -> None:
     quote a value only for a SELECT that casts data; this runs on the sync's own log). The sync
     role sees more than the MCP role: this does not prove the MCP role may read what the SELECT
     reads (its rights come from default privileges on `business`)."""
+    zone = timezone(config.settings)
     for q in questions.load(config.deployment, config.settings):
         args = {AS_OF: datetime.now(UTC)} | {n: p.default for n, p in q.spec.parameters.items()}
         try:
             with conn.cursor() as cur:
+                try:  # the server's session zone: one Postgres lacks makes every tool fail
+                    cur.execute("SELECT set_config('timezone', %s, true)", (zone,))
+                except psycopg2.errors.InvalidParameterValue:
+                    raise ConfigError(
+                        f"seamjoin.toml: timezone {zone!r} is not a zone name Postgres knows"
+                    ) from None
                 cur.execute(f"SELECT * FROM ({q.select}\n) q LIMIT 0", args)
                 got = [d.name for d in cur.description]
+        except ConfigError:
+            raise
         except Exception as e:
             raise ConfigError(f"questions/{q.name}.sql: {str(e).splitlines()[0]}") from e
         finally:

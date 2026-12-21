@@ -33,6 +33,8 @@ its integer parameters with defaults and bounds, the sources its freshness comes
 order, with a mark for the client's text). The server adds the data time, the warning, text cleaning, errors and the
 audit line to every question; the answer holds only the declared fields, and a SELECT must `LIMIT` itself (there is no row
 cap). Every file is checked as the server starts and after the sync's data load: a wrong one stops the server with one
-line naming the file, and makes the sync fail (exit 2) with the data already loaded and the views and questions not
-updated. An edited view part applies at the next sync. `examples/demo/questions/stale_deals.*` is the
+line naming the file, and makes the sync fail (exit 2) with the data already loaded. An edited view part applies at the next sync. `examples/demo/questions/stale_deals.*` is the
 worked example; the format is described at the top of `src/seamjoin/questions.py`.
+
+The top-level `timezone` of `seamjoin.toml` (an IANA name, required, written before the first `[table]`; the demo uses `Europe/Kyiv`) is the business time zone: the server's
+database session uses it, so a day in a question is a day of that clock, daylight saving included.

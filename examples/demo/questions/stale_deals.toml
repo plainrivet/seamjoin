@@ -62,7 +62,9 @@ name = "days_without_change"
 type = "integer"
 nullable = true
 description = """Whole days from last_changed_at to data_as_of, rounded down: 30 means at \
-least 30 and less than 31 days. A deal changed after data_as_of (loaded but not yet \
+least 30 and less than 31 days. The days are counted on the clock of the business time zone \
+(seamjoin.toml), so a day is a calendar day there, daylight-saving changes included, while \
+last_changed_at and data_as_of are in UTC. A deal changed after data_as_of (loaded but not yet \
 checked: during a sync, or after one whose check failed) is not listed until a sync \
 checks the copy."""
 
