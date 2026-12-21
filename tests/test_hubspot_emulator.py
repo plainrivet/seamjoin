@@ -565,7 +565,9 @@ def test_association_batch_read_answers_with_the_observed_shape_and_status(hub: 
         "fromObjectId": [unlinked], "fromObjectType": ["deal"], "toObjectType": ["contact"],
     }  # fmt: skip
     assert body["numErrors"] == 1
-    assert hub.call("POST", ASSOCIATIONS, {"inputs": [{"id": linked.id}]})[0] == 200  # no errors
+    status, _, body = hub.call("POST", ASSOCIATIONS, {"inputs": [{"id": linked.id}]})
+    assert status == 200  # no deal without links: 200, and no error keys at all
+    assert set(body) == ASSOCIATION_KEYS - {"errors", "numErrors"}
 
 
 def test_association_batch_read_takes_1000_inputs_not_1001_and_needs_the_token(hub: Hub) -> None:

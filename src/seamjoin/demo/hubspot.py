@@ -24,7 +24,7 @@ Sources (read 2026-12-19):
 - Deal to contact associations, batch read: `POST /crm/associations/2026-09/deals/contacts/batch/read`
   with `{"inputs":[{"id":...}]}`, documented limit 1,000 inputs. Shape and status were observed
   on a live test account on 2026-12-21 (shape only, no values): 207 when some deal is in `errors`,
-  200 when none is; a deal without linked
+  200 and no `errors` or `numErrors` keys when none is; a deal without linked
   contacts is listed only in `errors`, with category OBJECT_NOT_FOUND and subCategory
   crm.associations.NO_ASSOCIATIONS_FOUND. The documentation says the search endpoint returns no
   associations (not checked live). Live, one deal, one link and one unlink made in the HubSpot
@@ -612,7 +612,8 @@ def batch_read_associations(
             })  # fmt: skip
     payload = {
         "completedAt": ms(state.now), "status": "COMPLETE", "startedAt": ms(state.now),
-        "results": results, "errors": errors, "numErrors": len(errors),
+        "results": results,
+        **({"errors": errors, "numErrors": len(errors)} if errors else {}),
     }  # fmt: skip
     status = 207 if errors else 200
     if state.rewrite_associations is not None:
