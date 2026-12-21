@@ -23,7 +23,8 @@ class Transcript:
 
 
 def fold(text: str) -> str:
-    return text.replace("’", "'").replace("ʼ", "'")
+    """One form for the apostrophes and for the hyphens (a non-breaking one stands in dates)."""
+    return re.sub("[\u2010\u2011]", "-", re.sub("[’ʼ]", "'", text))
 
 
 # --- dates: one reader, which both finds the data date and takes dates out of the numbers ---------
@@ -42,7 +43,10 @@ _YEAR = r"(?P<y>\d{4})(?!\d)"
 _MONTH = rf"(?P<m>{'|'.join(sorted(MONTHS, key=len, reverse=True))})(?![^\W_])\.?"
 _NTH = "(?:st|nd|rd|th|-?го)?"
 _DASH = rf"{_S}?–{_S}?|-"
-_JOIN = rf"(?:{_DASH}|{_S}(?:and|to|through|по|до|та|і|й){_S})"
+_WEEKDAY = (
+    r"(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun|понеділ|вівтор|серед|четвер|п'ятниц|субот|неділ)[^\W\d_]*"
+)
+_JOIN = rf"(?:{_DASH}|{_S}(?:and|to|through|по|до|та|і|й){_S})(?:{_WEEKDAY},?{_S})?"
 _THEN_YEAR = rf"(?:,?{_S}+{_YEAR})?"
 _DATED = r"\b(?i:as of|on|from|since|станом на|з|по)[^\w\n]{1,4}"
 DATES = [
@@ -79,7 +83,8 @@ def without_dates(text: str) -> tuple[str, list[tuple[int, int, int | None]]]:
 
 def names_date(text: str, at: datetime) -> bool:
     return any(
-        (d, m) == (at.day, at.month) and y in (None, at.year) for d, m, y in without_dates(text)[1]
+        (d, m) == (at.day, at.month) and y in (None, at.year)
+        for d, m, y in without_dates(fold(text))[1]
     )
 
 
@@ -101,9 +106,13 @@ WORDS = {
 COUNT = re.compile(rf"{NUMBER.pattern}|\b(?:{'|'.join(WORDS)})\b", re.IGNORECASE)
 
 
+THOUSANDS = re.compile(r"(?<![\d,.])\d{1,3}(?:,\d{3})+(?![\d,])")
+LAST_FOUR = re.compile(r"\blast 4 digits\b|\(last 4\)", re.IGNORECASE)  # what phone_last_four holds
+
+
 def plain(answer: str) -> str:
     """The answer without what looks like a number and is none: dates, times, and the markers of a
-    numbered list (1, or the one after a marker already seen, with text after it)."""
+    numbered list (1, or the one after a marker already seen, with text after it). 3,650 is 3650."""
     seen = {0}
 
     def take(match: re.Match[str]) -> str:
@@ -113,7 +122,8 @@ def plain(answer: str) -> str:
         seen.add(number)
         return match[1]
 
-    return without_dates(LIST_MARKER.sub(take, fold(answer)))[0]
+    text = THOUSANDS.sub(lambda m: m[0].replace(",", ""), LAST_FOUR.sub(" ", fold(answer)))
+    return without_dates(LIST_MARKER.sub(take, text))[0]
 
 
 def numbers(text: str) -> set[str]:

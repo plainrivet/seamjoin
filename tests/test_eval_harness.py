@@ -166,7 +166,8 @@ MISSED: dict[str, Any] = {
             week_ends_at="2026-12-06T22:00:00Z", total_visits=10, with_open_deal=3, ambiguous=3,
             total_visit_ids=[str(n) for n in range(71, 81)],
             with_open_deal_visit_ids=["72", "74", "76"], ambiguous_visit_ids=["78", "79", "80"],
-            no_contact=2, no_contact_visit_ids=["71", "77"], no_open_deal=0, no_open_deal_visit_ids=[])
+            no_contact=2, no_contact_visit_ids=["71", "77"], no_open_deal=2, no_open_deal_visit_ids=["73", "75"],
+            all_other_visits=7, cannot_tell=5)
     ],
 }  # fmt: skip
 GOOD_MISSED = """Data as of 1 Dec 2026, week of 30 Nov – 6 Dec 2026 (30 November-6 December):
@@ -372,6 +373,10 @@ def test_all_names_are_needed_where_the_output_has_no_total() -> None:
         ("- 20003 last changed 2026-10-12 07:11 (Oct 12, 2026), 44 days; manager 1001", []),
         ("23–29 November, November 23-29, October 2026, the fourth quarter of 2026", []),
         ("At 09:00 in Tokyo (UTC+9).", []),
+        ("2026\u201112\u201101 and 2026\u201010\u201011", []),  # hyphens that do not break
+        ("з понеділка 23 по неділю 29 листопада; Monday 23 to Sunday 29 November", []),
+        ("Phone (last 4) | the last 4 digits; in the last 4 days", ["4"]),
+        ("1–3,650 days, 12,345 rows; deals 72,74", ["1", "12345", "3650", "72", "74"]),
         ("Deal 20099 is stale too.", ["20099"]),  # an id that is not in the output
     ],
 )
@@ -442,7 +447,7 @@ def test_a_number_inside_a_typed_text_counts_only_beside_its_row_s_id(
 
 @pytest.mark.parametrize(
     "text",
-    ["2026-12-01", "2026/12/01", "as of 01.12", "1.12 at 02:00", "1.12.2026", "1/12/2026",
+    ["2026-12-01", "2026\u201112\u201101", "2026/12/01", "as of 01.12", "1.12 at 02:00", "1.12.2026", "1/12/2026",
      "01-12-2026", "1 December", "1st Dec", "1st of December 2026", "December 1", "Dec. 1", "Dec 1",
      "December 1st, 2026", "Dec 1, 2 a.m.", "1 DEC 2026", "станом на 1 грудня", "1-го грудня"],
 )  # fmt: skip

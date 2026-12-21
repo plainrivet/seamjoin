@@ -1141,7 +1141,9 @@ def test_the_visits_of_no_contact_and_of_ambiguous_ones_are_told_apart(
         parts = ("with_open_deal", "no_open_deal", "ambiguous", "no_contact")
         assert sum(w[p] for p in parts) == w["total_visits"]
         assert sorted(v for p in parts for v in w[f"{p}_visit_ids"]) == sorted(w["total_visit_ids"])
-    assert row["no_open_deal"] > 0
+        assert w["cannot_tell"] == w["ambiguous"] + w["no_contact"]
+        assert w["all_other_visits"] == w["total_visits"] - w["with_open_deal"]
+    assert row["no_open_deal"] > 0 and row["with_open_deal"] > 0
     strangers = one(world, weeks_ago=9)
     assert strangers["no_contact"] == 21 and strangers["no_contact_visit_ids"] == e.strangers[:20]
 
