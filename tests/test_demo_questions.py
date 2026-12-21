@@ -1136,6 +1136,12 @@ def test_the_visits_of_no_contact_and_of_ambiguous_ones_are_told_apart(
     assert crowd["ambiguous_visit_ids"] == e.crowd
     assert crowd["ambiguous_candidate_ids"] == [str(400 + i) for i in range(20)]
     assert (crowd["no_contact"], crowd["no_contact_visit_ids"]) == (1, [e.nobody])
+    # one contact, no open deal: every visit is in exactly one of the four counts
+    for w in (row, crowd):
+        parts = ("with_open_deal", "no_open_deal", "ambiguous", "no_contact")
+        assert sum(w[p] for p in parts) == w["total_visits"]
+        assert sorted(v for p in parts for v in w[f"{p}_visit_ids"]) == sorted(w["total_visit_ids"])
+    assert row["no_open_deal"] > 0
     strangers = one(world, weeks_ago=9)
     assert strangers["no_contact"] == 21 and strangers["no_contact_visit_ids"] == e.strangers[:20]
 

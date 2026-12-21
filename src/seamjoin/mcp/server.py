@@ -55,7 +55,9 @@ STATEMENT_TIMEOUT = "5s"  # an estimate: the query on the demo data takes millis
 INSTRUCTIONS = (
     "seamjoin answers questions about the company's {sources} data from a local copy. It knows "
     "only what its tools describe; for anything else, say seamjoin does not know it and name the "
-    "nearest question it can answer. `describe` lists the questions and how fresh the data is."
+    "nearest question it can answer. Every number in an answer must stand in a tool's output: "
+    "no sums, no counts of your own, no other threshold offered as an example. `describe` lists "
+    "the questions and how fresh the data is."
 )
 audit = logging.getLogger("seamjoin.audit")
 

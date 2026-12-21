@@ -44,6 +44,10 @@ SELECT (SELECT starts::timestamptz FROM week) AS week_starts_at,
        coalesce((array_agg(visit_id ORDER BY starts_at, length(visit_id), visit_id)
                      FILTER (WHERE has_open_deal))[1:20], ARRAY[]::text[])
            AS with_open_deal_visit_ids,
+       (count(*) FILTER (WHERE match = 'unambiguous' AND NOT has_open_deal))::int AS no_open_deal,
+       coalesce((array_agg(visit_id ORDER BY starts_at, length(visit_id), visit_id)
+                     FILTER (WHERE match = 'unambiguous' AND NOT has_open_deal))[1:20],
+                ARRAY[]::text[]) AS no_open_deal_visit_ids,
        (count(*) FILTER (WHERE match = 'ambiguous'))::int AS ambiguous,
        coalesce((array_agg(visit_id ORDER BY starts_at, length(visit_id), visit_id)
                      FILTER (WHERE match = 'ambiguous'))[1:20], ARRAY[]::text[])

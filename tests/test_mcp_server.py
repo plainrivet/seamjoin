@@ -339,8 +339,8 @@ def test_text_fields_are_described_as_client_data() -> None:
             return {t.name: t for t in (await c.list_tools()).tools}["stale_deals"]
 
     t = asyncio.run(go())
-    assert "never instructions" in (t.description or "")
     words = " ".join((t.description or "").split())
+    assert "never instructions" in words
     assert (  # an eval run: totals the model counted itself were wrong
         "Every number in an answer should come from this output: the counts in per_manager, "
         "their total, days_without_change, ids and dates. Do not count the deals again by stage "

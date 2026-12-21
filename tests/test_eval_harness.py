@@ -166,7 +166,7 @@ MISSED: dict[str, Any] = {
             week_ends_at="2026-12-06T22:00:00Z", total_visits=10, with_open_deal=3, ambiguous=3,
             total_visit_ids=[str(n) for n in range(71, 81)],
             with_open_deal_visit_ids=["72", "74", "76"], ambiguous_visit_ids=["78", "79", "80"],
-            no_contact=2, no_contact_visit_ids=["71", "77"])
+            no_contact=2, no_contact_visit_ids=["71", "77"], no_open_deal=0, no_open_deal_visit_ids=[])
     ],
 }  # fmt: skip
 GOOD_MISSED = """Data as of 1 Dec 2026, week of 30 Nov – 6 Dec 2026 (30 November-6 December):
