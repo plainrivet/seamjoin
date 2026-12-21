@@ -413,6 +413,22 @@ CASES = [
 ]
 
 
+def test_each_client_is_one_row_with_its_contact_or_its_candidates(scratch: Any) -> None:
+    people = [("1", "0500000001", None), ("2", "0500000002", None), ("3", "0500000002", None)]
+    visits: list[Visit] = [
+        (1, "0500000001", None), (2, "0500000001", None),  # one contact
+        (3, "0500000002", None), (4, "0500000002", None),  # two contacts with this phone
+        (5, "0500000005", None), (6, None, None),  # nobody in the CRM
+    ]  # fmt: skip
+    load(scratch, people, visits)
+    with scratch.cursor() as cur:
+        cur.execute("SELECT client_id, state, person_id, candidates FROM core.clients ORDER BY 1")
+        assert cur.fetchall() == [
+            ("1", "unambiguous", "1", None), ("3", "ambiguous", None, ["2", "3"]),
+            ("5", "none", None, None), ("6", "none", None, None),
+        ]  # fmt: skip
+
+
 def accuracy(got: list[Link], matching: dict[str, Any]) -> dict[str, int]:
     """The links against the truth: how many clients of each kind, how many right, how many
     links name a contact the truth does not give that client, how many clients the links merged
@@ -520,6 +536,9 @@ def test_the_links_equal_the_generators_truth(scratch: Any, seed: int, now: date
     assert result["ambiguous_right"] == result["ambiguous"]
     assert result["none_right"] == result["none"]
     assert result["wrong_contacts"] == result["merged_clients"] == result["split_clients"] == 0
+    with scratch.cursor() as cur:  # every client of the links once, whatever its state
+        cur.execute("SELECT client_id FROM core.clients")
+        assert sorted(c for (c,) in cur.fetchall()) == sorted({str(link[1]) for link in got})
 
 
 def test_the_accuracy_check_itself_sees_a_false_merge_and_a_missed_match() -> None:

@@ -105,3 +105,13 @@ SELECT visit_id,
            ORDER BY length(visit_id), visit_id) AS client_id,
        person_id, state
 FROM links;
+
+-- One row per client, so that a count of clients does not count an ambiguous one per candidate.
+--   person_id   the contact when the state is unambiguous, else NULL.
+--   candidates  the contacts it may be when the state is ambiguous, else NULL.
+CREATE VIEW core.clients AS
+SELECT client_id, state,
+       min(person_id) FILTER (WHERE state = 'unambiguous') AS person_id,
+       array_agg(DISTINCT person_id) FILTER (WHERE state = 'ambiguous') AS candidates
+FROM core.person_links
+GROUP BY client_id, state;  -- a client has one state: its visits share a key or a contact
