@@ -540,7 +540,7 @@ TYPE_KEYS = {"category", "typeId", "label", "fromObjectTypeId", "toObjectTypeId"
 ERROR_KEYS = {"status", "category", "subCategory", "message", "context"}
 
 
-def test_association_batch_read_answers_207_with_the_observed_shape(hub: Hub) -> None:
+def test_association_batch_read_answers_with_the_observed_shape_and_status(hub: Hub) -> None:
     linked = ACTIVE_DEALS[0]
     unlinked = "6000000"
     hub.state.add_deals(1)
@@ -565,11 +565,12 @@ def test_association_batch_read_answers_207_with_the_observed_shape(hub: Hub) ->
         "fromObjectId": [unlinked], "fromObjectType": ["deal"], "toObjectType": ["contact"],
     }  # fmt: skip
     assert body["numErrors"] == 1
+    assert hub.call("POST", ASSOCIATIONS, {"inputs": [{"id": linked.id}]})[0] == 200  # no errors
 
 
 def test_association_batch_read_takes_1000_inputs_not_1001_and_needs_the_token(hub: Hub) -> None:
     ids = [{"id": ACTIVE_DEALS[0].id}] * 1000
-    assert hub.call("POST", ASSOCIATIONS, {"inputs": ids})[0] == 207
+    assert hub.call("POST", ASSOCIATIONS, {"inputs": ids})[0] == 200
     assert hub.call("POST", ASSOCIATIONS, {"inputs": [*ids, ids[0]]})[0] == 400
     assert hub.call("POST", ASSOCIATIONS, {"inputs": [{"id": 5}]})[0] == 400
     assert hub.call("POST", ASSOCIATIONS, {"inputs": [{"id": "1"}]}, token=None)[0] == 401

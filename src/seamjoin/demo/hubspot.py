@@ -22,8 +22,9 @@ Sources (read 2026-12-19):
   The property list (`list_properties`): path and shape checked live on 2026-12-20.
 
 - Deal to contact associations, batch read: `POST /crm/associations/2026-09/deals/contacts/batch/read`
-  with `{"inputs":[{"id":...}]}`, documented limit 1,000 inputs. Shape and the 207 status were
-  observed on a live test account on 2026-12-21 (shape only, no values); a deal without linked
+  with `{"inputs":[{"id":...}]}`, documented limit 1,000 inputs. Shape and status were observed
+  on a live test account on 2026-12-21 (shape only, no values): 207 when some deal is in `errors`,
+  200 when none is; a deal without linked
   contacts is listed only in `errors`, with category OBJECT_NOT_FOUND and subCategory
   crm.associations.NO_ASSOCIATIONS_FOUND. The documentation says the search endpoint returns no
   associations (not checked live). Live, one deal, one link and one unlink made in the HubSpot
@@ -571,7 +572,8 @@ def list_properties(state: HubSpotState, object_type: str) -> dict[str, Any]:
 def batch_read_associations(
     state: HubSpotState, body: dict[str, Any]
 ) -> tuple[int, dict[str, Any]]:
-    """Deals to contacts. Status 207 and the body shape are as observed live; the order of
+    """Deals to contacts. Status (207 with errors, 200 without) and the body shape are
+    as observed live; the order of
     `results` and `to`, the text of `message`, the values of `status` and the times, and the
     answer for an id that is no live deal are NOT measured (here: input order, link order, and an
     id that is no live deal gets the same no-associations error)."""
@@ -612,9 +614,10 @@ def batch_read_associations(
         "completedAt": ms(state.now), "status": "COMPLETE", "startedAt": ms(state.now),
         "results": results, "errors": errors, "numErrors": len(errors),
     }  # fmt: skip
+    status = 207 if errors else 200
     if state.rewrite_associations is not None:
-        return state.rewrite_associations(207, payload)
-    return 207, payload
+        return state.rewrite_associations(status, payload)
+    return status, payload
 
 
 def route(

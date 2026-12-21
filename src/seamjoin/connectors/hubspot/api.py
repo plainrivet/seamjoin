@@ -11,11 +11,11 @@ Facts this relies on (developers.hubspot.com, read 2026-12-19, and a live test a
   one request.");
 - association batch read, deals to contacts (documented limit 1,000 inputs per request; the
   documentation says the search endpoint returns no associations, not checked live). Live test
-  account, 2026-12-21: the answer is HTTP 207 with `results` (one per deal that has contacts:
+  account, 2026-12-21: the answer is HTTP 207 when some deal is in `errors`
+  and 200 when none is (the live contract test, one linked deal), with `results` (one per deal that has contacts:
   `from.id` a string, `to` entries with `toObjectId` an int) and `errors` (one per deal without
   contacts, category OBJECT_NOT_FOUND, subCategory crm.associations.NO_ASSOCIATIONS_FOUND, the
-  deal's id in `context.fromObjectId`). Not measured: a status other than 207 (200 is accepted on
-  the same body), `paging` inside a result (stops the sync), how many `to` entries come before
+  deal's id in `context.fromObjectId`). Not measured: `paging` inside a result (stops the sync), how many `to` entries come before
   paging, rate limits of this endpoint. That a link change moves the deal's last-modified time is
   measured only in part: see `deals_to_link` in source.py;
 - a requested property that does not exist is silently left out of the response (measured
