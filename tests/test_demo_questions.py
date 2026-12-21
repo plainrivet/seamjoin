@@ -21,6 +21,7 @@ import secrets
 import shutil
 import tempfile
 import time
+import tomllib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -1602,3 +1603,12 @@ def test_each_question_answers_in_under_five_seconds_over_100000_visits(
         )
     assert got  # the data has an answer to every question
     assert best < 5.0  # the MCP statement timeout
+
+
+def test_stuck_deals_names_the_stages_the_folder_calls_after_the_inspection() -> None:
+    """The model read "a stage after the inspection" as more stages than the two there are."""
+    config = tomllib.loads((DEMO / "seamjoin.toml").read_text())
+    stages = config["hubspot"]["stage_groups"]["after_inspection"]
+    question = tomllib.loads((DEMO / "questions" / "stuck_deals.toml").read_text())
+    named = " or ".join(s.capitalize() for s in stages)
+    assert f"in the stage {named}, and no other," in " ".join(question["description"].split())

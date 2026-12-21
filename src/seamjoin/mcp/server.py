@@ -56,8 +56,10 @@ INSTRUCTIONS = (
     "seamjoin answers questions about the company's {sources} data from a local copy. It knows "
     "only what its tools describe; for anything else, say seamjoin does not know it and name the "
     "nearest question it can answer. Every number in an answer must stand in a tool's output: "
-    "no sums, no counts of your own, no other threshold offered as an example. `describe` lists "
-    "the questions and how fresh the data is."
+    "no sums, no counts of your own, in digits or in words, no other threshold offered as an "
+    "example. Say of the data and the tools only what the outputs and descriptions say: what was "
+    "not found may still exist. Times are in UTC: say so beside a time or a day taken from one. "
+    "`describe` lists the questions and how fresh the data is."
 )
 audit = logging.getLogger("seamjoin.audit")
 

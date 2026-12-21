@@ -1,10 +1,10 @@
 # The tool `stuck_deals`: its description reaches the model as written here.
 description = '''
-Open HubSpot deals in a stage after the inspection whose client's last done inspection is more than
-`days` days old (14 by default), as of the last finished sync check (data_as_of), counted per
-manager. For open deals with no change in HubSpot, whatever happened in the bookings, use
-stale_deals. Does not answer why a deal is stuck, how many deals are in a stage, or anything about a
-deal with no done inspection.
+Open HubSpot deals in the stage Inspection or Estimate, and no other, whose client's last done
+inspection is more than `days` days old (14 by default), as of the last finished sync check
+(data_as_of), counted per manager. For open deals with no change in HubSpot, whatever happened in
+the bookings, use stale_deals. Does not answer why a deal is stuck, how many deals are in a stage,
+or anything about a deal with no done inspection.
 
 The client is the person behind the deal's HubSpot contact, found in the bookings by phone or
 e-mail. Only deals linked to a contact are seen, and a deal in a stage HubSpot no longer lists is

@@ -7,16 +7,18 @@ matches. Does not answer why a visit was missed, or anything about names, phones
 
 `weeks_ago` is 0 by default: the week that data_as_of falls in, the whole week; 1 is the week
 before. A missed visit counts only once its start is not after data_as_of; a cancelled visit counts
-wherever it falls in the week. One row, each count with up to 20 visit ids (the earliest ones; a
-count above 20 means the list is cut). The total is with_open_deal and all_other_visits;
-all_other_visits is no_open_deal (one HubSpot contact and no open deal found) and cannot_tell;
-cannot_tell is ambiguous and no_contact. A client is ambiguous when two or more HubSpot contacts
-share its phone or e-mail: ambiguous_candidate_ids names up to 20 of those contacts; such a visit is
-counted once, and never under with_open_deal. no_contact counts the visits of a client no HubSpot
-contact matches (a visit whose phone nobody in HubSpot has is not tried by e-mail): they may have a
-deal that is not found. A deal counts as open by its stage now, if it was created by data_as_of;
-only deals linked to the client's own contact are seen, not those of a duplicate contact. Every
-number in an answer should come from this output, not from counting the ids.'''
+wherever it falls in the week. When data_as_of is before week_ends_at the week is not over: say that
+the counts may still grow. Missed and cancelled visits are not told apart. One row, each count with
+up to 20 visit ids (the earliest ones; a count above 20 means the list is cut). The total is
+with_open_deal and all_other_visits; all_other_visits is no_open_deal (one HubSpot contact and no
+open deal found) and cannot_tell; cannot_tell is ambiguous and no_contact. A client is ambiguous
+when two or more HubSpot contacts share its phone or e-mail: ambiguous_candidate_ids names up to 20
+of those contacts; such a visit is counted once, and never under with_open_deal. no_contact counts
+the visits of a client no HubSpot contact matches (a visit whose phone nobody in HubSpot has is not
+tried by e-mail): they may have a deal that is not found. A deal counts as open by its stage now, if
+it was created by data_as_of; only deals linked to the client's own contact are seen, not those of a
+duplicate contact. Every number in an answer should come from this output, not from counting the
+ids.'''
 
 [parameters.weeks_ago]
 type = "integer"
