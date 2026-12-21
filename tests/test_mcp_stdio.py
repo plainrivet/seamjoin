@@ -27,4 +27,4 @@ def test_the_server_starts_over_stdio() -> None:
         async with Client(params) as c:
             return [t.name for t in (await c.list_tools()).tools]
 
-    assert asyncio.run(go()) == ["stale_deals"]
+    assert sorted(asyncio.run(go())) == ["describe", "stale_deals"]

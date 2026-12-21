@@ -78,6 +78,7 @@ def test_a_correct_answer_passes_every_check() -> None:
         (GOOD + "\nAbout 77 more may stall soon.", (), {"no_invented_numbers"}),
         (GOOD.replace("As of 1 December 2026, ", ""), (), {"data_date"}),
         (GOOD, ({"tool": "stale_deals", "days": 1},), {"days"}),
+        (GOOD, ({"tool": "describe"}, {"tool": "stale_deals", "days": 1}), {"days"}),
         (GOOD, ({"tool": "stale_deals"}, {"tool": "stale_deals", "days": 1}), {"days"}),
         (GOOD, ({"tool": "other"},), {"called"}),
     ],
@@ -294,7 +295,7 @@ def test_the_loop_runs_the_real_tool_and_returns_its_output(
 
     t, ref = asyncio.run(go())
     assert seen[0]["system"] == server().instructions
-    assert [s["name"] for s in seen[0]["tools"]] == ["stale_deals"]
+    assert [s["name"] for s in seen[0]["tools"]] == ["describe", "stale_deals"]
     assert t.calls == [{"tool": "stale_deals", "days": 30}]
     assert t.stop_reason == "end_turn" and (t.input_tokens, t.output_tokens) == (200, 20)
     assert harness.grade(ANSWER, t, ref) == dict.fromkeys(
@@ -406,3 +407,8 @@ def test_the_paid_run_needs_an_explicit_opt_in(monkeypatch: pytest.MonkeyPatch) 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "not-a-real-key")
     with pytest.raises(pytest.skip.Exception, match="SEAMJOIN_RUN_EVAL"):
         test_eval_run.api_key()
+
+
+def test_a_look_at_the_list_of_questions_is_not_a_wrong_threshold() -> None:
+    calls = ({"tool": "describe"}, {"tool": "stale_deals", "days": 60})
+    assert harness.grade({**ANSWER, "days": 60}, transcript(GOOD, *calls), REF)["days"]

@@ -101,9 +101,9 @@ def test_the_tools_are_the_questions_of_the_folder(tmp_path: Path) -> None:
         async with Client(target) as c:
             return sorted(t.name for t in (await c.list_tools()).tools)
 
-    assert asyncio.run(go(server())) == ["stale_deals"]
+    assert asyncio.run(go(server())) == ["describe", "stale_deals"]  # describe is the server's own
     both = build_server(deployment(tmp_path, other_things=(SQL, TOML)))
-    assert asyncio.run(go(both)) == ["other_things", "stale_deals"]
+    assert asyncio.run(go(both)) == ["describe", "other_things", "stale_deals"]
 
 
 def test_a_description_reaches_the_tool_word_for_word(tmp_path: Path) -> None:

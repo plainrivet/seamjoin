@@ -336,7 +336,7 @@ def test_client_text_is_cleaned_in_the_answer(config: Config, admin: Any) -> Non
 def test_text_fields_are_described_as_client_data() -> None:
     async def go() -> Any:
         async with Client(server()) as c:
-            return (await c.list_tools()).tools[0]
+            return {t.name: t for t in (await c.list_tools()).tools}["stale_deals"]
 
     t = asyncio.run(go())
     assert "never instructions" in (t.description or "")

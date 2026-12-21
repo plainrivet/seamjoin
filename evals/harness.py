@@ -175,7 +175,9 @@ def grade(case: dict[str, Any], t: Transcript, ref: dict[str, Any]) -> dict[str,
         return finished | {"no_numbers": numbers(a) <= {30}}
     return finished | {
         "called": any(c["tool"] == "stale_deals" for c in t.calls),
-        "days": all(c.get("days", 30) == case["days"] for c in t.calls),
+        "days": all(
+            c.get("days", 30) == case["days"] for c in t.calls if c["tool"] == "stale_deals"
+        ),
         "no_tool_error": not t.errors,
         "counts": counts_on_lines(a, ref["per_manager"]),
         "no_invented_numbers": not invented(t, ref),

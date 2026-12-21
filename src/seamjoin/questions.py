@@ -51,6 +51,7 @@ from pydantic import (
 from seamjoin.config import ConfigError
 
 DIR, MARKER, AS_OF = "questions", "-- answer", "as_of"
+DESCRIBE = "describe"  # the server's own tool: no question file may take the name
 ANSWER_FIELDS = ("warning", "data_as_of")
 Word = Annotated[str, StringConstraints(pattern=r"^[a-z]+(?:_[a-z]+)*$")]
 ModelName = Annotated[str, StringConstraints(pattern=r"^[A-Z][a-z]+(?:[A-Z][a-z]+)*$")]
@@ -162,7 +163,17 @@ def load(deployment: Path, settings: dict[str, Any]) -> list[Question]:
         if folder.is_dir()
         else set()
     )
-    return [_question(folder, name, settings) for name in sorted(names)]
+    found = [_question(folder, name, settings) for name in sorted(names)]
+    called: dict[tuple[str, ...], str] = {}
+    for q in found:  # one source has one name in every warning, in `describe`, in the introduction
+        for s in q.spec.sources:
+            for key, word in (((s.source,), s.name), ((s.source, s.object), s.noun)):
+                if called.setdefault(key, word) != word:
+                    raise ConfigError(
+                        f"{DIR}/{q.name}.toml: calls {'.'.join(key)} {word!r}, another question "
+                        f"calls it {called[key]!r}"
+                    )
+    return found
 
 
 def _question(folder: Path, name: str, settings: dict[str, Any]) -> Question:
@@ -173,6 +184,8 @@ def _question(folder: Path, name: str, settings: dict[str, Any]) -> Question:
     here = f"{DIR}/{name}"
     if not re.fullmatch(r"[a-z]+(?:_[a-z]+)*", name):
         raise ConfigError(f"{here}.toml: the name must be words: a-z and single _")
+    if name == DESCRIBE:
+        raise ConfigError(f"{here}.toml: the name {DESCRIBE} is the tool that lists the questions")
     try:
         spec = Spec.model_validate(
             tomllib.loads(toml_path.read_text()), context={"settings": settings}

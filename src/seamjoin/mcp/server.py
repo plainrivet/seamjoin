@@ -14,7 +14,10 @@ The engine, not the question file, adds to every answer "data as of" (the earlie
 syncs that finished their check, over the question's sources) and a warning as its first field
 when the latest sync of any of the sources failed (before its check, or reading links after it),
 its check found lost records, or the source returned an empty list; the warning names the source
-when the question has several. A source that has never finished a sync is a refusal. The answer
+when the question has several. A source that has never finished a sync is a refusal.
+The tool `describe` lists the questions of the folder (name, the description's first paragraph,
+parameters with bounds, sources) and each source's data time and warning; a source that has never
+finished a sync is shown so, and before the first sync (no views yet) all are. The answer
 holds only the declared fields: a column the file does not declare, or a declared field the query
 does not return, is an error naming it. Every string in an answer is cleaned (`clean`), marked as
 client text or not. Arguments of the wrong type, out of range or not declared are refused before
@@ -44,14 +47,15 @@ from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field, create_model
 
 from seamjoin.config import ConfigError, add_env_file, folder, read_settings, timezone
-from seamjoin.questions import Column, Question, Source, load
+from seamjoin.questions import DESCRIBE, Column, Question, Source, load
 
 NO_SYNC = "No sync has finished yet, so there is no data. Run the sync first."
 TEXT_LIMIT = 200  # characters per text field: a deal name or a person's name, not a document
 STATEMENT_TIMEOUT = "5s"  # an estimate: the query on the demo data takes milliseconds
 INSTRUCTIONS = (
-    "seamjoin answers questions about the company's HubSpot deals from a local copy. It knows "
-    "only what its tools describe; for anything else, say seamjoin does not know it."
+    "seamjoin answers questions about the company's {sources} data from a local copy. It knows "
+    "only what its tools describe; for anything else, say seamjoin does not know it and name the "
+    "nearest question it can answer. `describe` lists the questions and how fresh the data is."
 )
 audit = logging.getLogger("seamjoin.audit")
 
@@ -165,13 +169,30 @@ def build_server(deployment: Path) -> QuestionServer:
     questions = load(deployment, settings)
     if not questions:
         raise ConfigError(f"{deployment / 'questions'}: no question (<name>.sql and <name>.toml)")
-    server = QuestionServer("seamjoin", instructions=INSTRUCTIONS)
+    names = list(dict.fromkeys(s.name for q in questions for s in q.spec.sources))
+    server = QuestionServer(
+        "seamjoin",
+        instructions=INSTRUCTIONS.format(
+            sources=" and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
+        ),
+    )
+    annotations = ToolAnnotations(read_only_hint=True, open_world_hint=False)
+    server.add_tool(
+        _describe_tool(questions, zone),
+        name=DESCRIBE,
+        description="What seamjoin can answer (its questions, their parameters and sources) and how "
+        "fresh each source is, with its warning. A question over several sources answers as of the "
+        "earliest of their data times, carries the warnings of all, and refuses while one of them "
+        "has never finished a sync. No arguments.",
+        annotations=annotations,
+    )
+    server.declared[DESCRIBE] = set()
     for q in questions:
         server.add_tool(
             _tool(q, zone),
             name=q.name,
             description=q.spec.description,
-            annotations=ToolAnnotations(read_only_hint=True, open_world_hint=False),
+            annotations=annotations,
         )
         server.declared[q.name] = set(q.spec.parameters)
     return server
@@ -222,36 +243,125 @@ def _tool(q: Question, zone: str) -> Callable[..., Any]:
     ]
 
     def tool(**args: int) -> BaseModel:
-        started, outcome, rows = time.monotonic(), "ok", 0
-        try:
-            answer = _answer(q, args, zone, answer_model, row_model, group_models)
-            rows = len(getattr(answer, q.spec.output.rows))
-            return answer
-        except Misconfigured:
-            outcome = "misconfigured"
-            raise
-        except ToolError:
-            outcome = "refused"
-            raise
-        except psycopg2.Error as e:
-            outcome = f"database:{type(e).__name__}"
-            raise ToolError(
-                f"The seamjoin database did not answer ({type(e).__name__}). Check that Postgres "
-                "is running and the sync has been set up."
-            ) from None
-        except Exception as e:  # noqa: BLE001 - every failure becomes a plain ToolError
-            outcome = f"error:{type(e).__name__}"
-            raise ToolError(f"seamjoin failed inside ({type(e).__name__}); see its log.") from None
-        finally:
-            audit.info(json.dumps({
-                "tool": q.name, "args": args, "rows": rows,
-                "ms": round((time.monotonic() - started) * 1000), "outcome": outcome,
-            }))  # fmt: skip
+        return _audited(
+            q.name,
+            args,
+            lambda: _answer(q, args, zone, answer_model, row_model, group_models),
+            lambda a: len(getattr(a, q.spec.output.rows)),
+        )
 
     tool.__signature__ = inspect.Signature(params, return_annotation=answer_model)  # type: ignore[attr-defined]
     tool.__annotations__ = {**{p.name: p.annotation for p in params}, "return": answer_model}
     tool.__name__ = q.name
     return tool
+
+
+def _audited[T: BaseModel](
+    name: str, args: dict[str, int], work: Callable[[], T], count: Callable[[T], int]
+) -> T:
+    """Runs a tool's work: every failure a plain ToolError, one audit line (no data values)."""
+    started, outcome, rows = time.monotonic(), "ok", 0
+    try:
+        answer = work()
+        rows = count(answer)
+        return answer
+    except Misconfigured:
+        outcome = "misconfigured"
+        raise
+    except ToolError:
+        outcome = "refused"
+        raise
+    except psycopg2.Error as e:
+        outcome = f"database:{type(e).__name__}"
+        raise ToolError(
+            f"The seamjoin database did not answer ({type(e).__name__}). Check that Postgres "
+            "is running and the sync has been set up."
+        ) from None
+    except Exception as e:  # noqa: BLE001 - every failure becomes a plain ToolError
+        outcome = f"error:{type(e).__name__}"
+        raise ToolError(f"seamjoin failed inside ({type(e).__name__}); see its log.") from None
+    finally:
+        audit.info(json.dumps({
+            "tool": name, "args": args, "rows": rows,
+            "ms": round((time.monotonic() - started) * 1000), "outcome": outcome,
+        }))  # fmt: skip
+
+
+def _fresh(cur: Any, sources: Sequence[Source]) -> dict[tuple[str, str], tuple[Any, ...]] | None:
+    """The freshness row of each source and object that has one; None before the views exist."""
+    try:
+        cur.execute(FRESHNESS, (tuple((s.source, s.object) for s in sources),))
+    except psycopg2.errors.UndefinedTable:  # the layers come with the first good sync
+        return None
+    return {(r[0], r[1]): r[2:] for r in cur.fetchall()}
+
+
+class DescribedParameter(BaseModel):
+    default: int
+    min: int
+    max: int
+
+
+class DescribedQuestion(BaseModel):
+    name: str
+    about: str
+    parameters: dict[str, DescribedParameter]
+    sources: list[str]
+
+
+class DescribedSource(BaseModel):
+    source: str
+    data_as_of: datetime | None
+    warning: str | None
+
+
+class Described(BaseModel):
+    questions: list[DescribedQuestion]
+    sources: list[DescribedSource]
+
+
+def _describe_tool(questions: list[Question], zone: str) -> Callable[[], Described]:
+    def describe() -> Described:
+        return _audited(
+            DESCRIBE, {}, lambda: _describe(questions, zone), lambda d: len(d.questions)
+        )
+
+    return describe
+
+
+def _describe(questions: list[Question], zone: str) -> Described:
+    sources = {(s.source, s.object): s for q in questions for s in q.spec.sources}
+    conn = connect(zone)
+    try:
+        with conn.cursor() as cur:
+            fresh = _fresh(cur, list(sources.values())) or {}
+    finally:
+        conn.close()
+    described = []
+    for key, s in sources.items():
+        as_of = fresh[key][0] if key in fresh else None
+        described.append(
+            DescribedSource(
+                source=_called([s]),
+                data_as_of=None if as_of is None else as_of.astimezone(UTC),
+                warning=NO_SYNC if as_of is None else _warnings([s], fresh),
+            )
+        )
+    return Described(
+        questions=[
+            DescribedQuestion(
+                name=q.name,
+                about=" ".join(q.spec.description.split("\n\n")[0].split()),
+                parameters={
+                    n: DescribedParameter(default=p.default, min=p.min, max=p.max)
+                    for n, p in q.spec.parameters.items()
+                },
+                sources=[_called([s]) for s in q.spec.sources],
+            )
+            for q in questions
+        ],
+        sources=described,
+    )
 
 
 def _answer(
@@ -266,11 +376,9 @@ def _answer(
     conn = connect(zone)
     try:
         with conn.cursor() as cur:
-            try:
-                cur.execute(FRESHNESS, (tuple((s.source, s.object) for s in q.spec.sources),))
-            except psycopg2.errors.UndefinedTable:  # the layers come with the first good sync
-                raise ToolError(NO_SYNC) from None
-            fresh = {(r[0], r[1]): r[2:] for r in cur.fetchall()}
+            fresh = _fresh(cur, q.spec.sources)
+            if fresh is None:
+                raise ToolError(NO_SYNC)
             missing = [s for s in q.spec.sources if (s.source, s.object) not in fresh
                        or fresh[(s.source, s.object)][0] is None]  # fmt: skip
             if missing:
