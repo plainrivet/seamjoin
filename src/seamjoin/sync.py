@@ -55,7 +55,8 @@ def run(config: Config, *, now_ms: int | None = None, **clients: Any) -> list[Ru
     failed: Exception | None = None
     try:
         for connector in connectors:
-            # A connector's failure is recorded as one before its check, for its objects only;
+            # A connector's failure is recorded as a failed sync for its objects only (before its
+            # check, or, for HubSpot's deal-contact links, after it: see that connector's sync);
             # the next connector still runs, and the sync then raises the first failure.
             try:
                 load = _loader(connector.NAME, config, options)
@@ -68,7 +69,7 @@ def run(config: Config, *, now_ms: int | None = None, **clients: Any) -> list[Ru
                 failed = failed or e
         if failed:
             raise failed
-        # After every check, meta already says what raw holds, and a failed layer rebuild keeps
+        # After every connector, meta already says what raw holds (links aside, see above), and a failed layer rebuild keeps
         # the old views, which read raw live: such a failure leaves only the exit code (on the
         # very first sync there are no views yet, and the tool says no sync has finished).
         with closing(psycopg2.connect(config.db_url)) as conn:

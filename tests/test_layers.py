@@ -345,7 +345,8 @@ def test_the_demo_folder_builds_the_views_the_package_built_before(config: Confi
         assert layers.build(c, before) is True
     finally:
         c.close()
-    assert len(now) == 5 and rows(SYNC_URL, VIEWDEFS) == now
+    # core.deal_contacts came after the fixture: the others are rebuilt from it unchanged
+    assert len(now) == 6 and rows(SYNC_URL, VIEWDEFS) == [r for r in now if r[1] != "deal_contacts"]
 
 
 def test_an_edited_file_in_the_folder_rebuilds_the_views(config: Config, tmp_path: Path) -> None:
@@ -385,7 +386,7 @@ def test_status_shows_each_source_the_refusal_and_what_is_not_stored(
     assert out[3] == cli.NOT_STORED
     sync._record_failure(config, ms(SYNC_AT), "PipelineStepFailed", {"hubspot": ("deals",)})
     assert cli.status(SYNC_URL) == 1
-    assert "failed before its check (PipelineStepFailed)" in capsys.readouterr().out
+    assert "failed (PipelineStepFailed)" in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(

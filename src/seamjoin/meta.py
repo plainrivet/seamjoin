@@ -1,8 +1,9 @@
 """Service schema `meta`: one row per object per check, written by reconciliation (a sync that
 reads lost records again checks twice: two rows per object), or by the sync when it failed
-before its last check (`error` set). A sync refused because another was running writes one row
-with object `sync` (`error` SyncAlreadyRunning), which business.freshness leaves out. Its schema
-only gains columns."""
+before its last check, or after it while reading deal-contact links (`error` set; after a links
+failure the ok rows of the same sync stay, and `as_of` is taken from them). A sync refused
+because another was running writes one row with object `sync` (`error` SyncAlreadyRunning),
+which business.freshness leaves out. Its schema only gains columns."""
 
 from dataclasses import dataclass
 from typing import Any
@@ -36,7 +37,8 @@ class Run:
     deleted: int
     lost_ids: tuple[str, ...]
     refused_empty_source: bool = False
-    error: str | None = None  # the exception's class name when the sync failed before this check
+    # the exception's class name when the sync failed before this check, or after it (links)
+    error: str | None = None
     lost_since_ms: int | None = None  # the earliest last-modified among lost ids; not stored
 
     @property

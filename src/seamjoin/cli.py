@@ -32,8 +32,9 @@ ORDER BY r.source, r.object, r.id DESC
 """
 REFUSAL = "SELECT finished_at FROM meta.sync_runs WHERE object = 'sync' ORDER BY id DESC LIMIT 1"
 NOT_STORED = (
-    "Not stored: a failure after the last check (for example while rebuilding the views) leaves "
-    "only the sync's exit code and its log."
+    "Not stored: a failure while rebuilding the views leaves only the sync's exit code and its "
+    "log. Also: a failure while reading deal-contact links is shown as failed, but the data-as-of "
+    "time shown is that of the last check, which does not cover the links."
 )
 
 
@@ -54,7 +55,7 @@ def status(db_url: str) -> int:
         outcome = (
             "ok"
             if ok
-            else f"failed before its check ({error})"
+            else f"failed ({error})"
             if error
             else "source listed nothing; deletions not applied"
             if empty

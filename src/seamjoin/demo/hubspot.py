@@ -21,6 +21,17 @@ Sources (read 2026-12-19):
 - Response shapes were observed on a live test account on 2026-12-19 (shapes only, no values).
   The property list (`list_properties`): path and shape checked live on 2026-12-20.
 
+- Deal to contact associations, batch read: `POST /crm/associations/2026-09/deals/contacts/batch/read`
+  with `{"inputs":[{"id":...}]}`, documented limit 1,000 inputs. Shape and the 207 status were
+  observed on a live test account on 2026-12-21 (shape only, no values); a deal without linked
+  contacts is listed only in `errors`, with category OBJECT_NOT_FOUND and subCategory
+  crm.associations.NO_ASSOCIATIONS_FOUND. The documentation says the search endpoint returns no
+  associations (not checked live). Live, one deal, one link and one unlink made in the HubSpot
+  interface from the deal's side each changed that deal's hs_lastmodifieddate (only id,
+  hs_lastmodifieddate and the association count were read). NOT measured: linking from the contact
+  side, through the API, a contact merge, whether other deal properties change, whether the
+  association read can lag behind the deal's time.
+
 Notes are not emulated in this step: the first question does not need them and the scope the
 notes endpoint requires was not verified.
 """
@@ -61,6 +72,10 @@ DEFAULT_PROPS = {
         "hs_lastmodifieddate", "hs_object_id",
     ),
 }  # fmt: skip
+
+MAX_ASSOCIATION_INPUTS = 1_000  # documented
+# The emulator's own copy: it stays stdlib only and does not import the code it stands in for.
+NO_ASSOCIATIONS = "crm.associations.NO_ASSOCIATIONS_FOUND"
 
 GENERIC_400 = "There was a problem with the request."
 CAP_400 = (
@@ -132,6 +147,16 @@ class HubSpotState:
         self._fault: tuple[int, int | None, str] | None = None
         self._fault_left = 0
         self._hooks: list[Callable[[], None]] = []
+        # Deal id -> ids of its linked contacts, in the order they were linked.
+        self.links: dict[str, list[str]] = {}
+        # Every request the server received, (method, path), failed ones included.
+        self.requests: list[tuple[str, str]] = []
+        # The deal ids of every association batch read that was answered, one list per request.
+        self.association_asks: list[list[str]] = []
+        # Test hook: given the association batch read's status and body, returns the pair to send.
+        self.rewrite_associations: (
+            Callable[[int, dict[str, Any]], tuple[int, dict[str, Any]]] | None
+        ) = None
 
     @classmethod
     def from_company(cls, company: Company, now: datetime) -> "HubSpotState":
@@ -146,6 +171,7 @@ class HubSpotState:
                 "dealname": d.name, "dealstage": d.stage, "pipeline": "default",
                 "hubspot_owner_id": d.manager_id, "closedate": None, "amount": None,
             })  # fmt: skip
+            state.links[d.id] = [d.contact_id]
             if d.archived:
                 state.records["deals"][d.id].archived = True
                 state.records["deals"][d.id].archived_at = d.updated_at
@@ -229,6 +255,35 @@ class HubSpotState:
             rec.props.update(props)
             rec.props[LAST_MODIFIED[object_type]] = ms(self.now)
             rec.updated = self.now
+
+    def link(self, deal_id: str, contact_id: str) -> None:
+        """Link a contact to a deal. The deal's last-modified time moves to `now` (measured live
+        for a link made in the interface from the deal's side; other deal properties are not
+        touched here, NOT measured whether HubSpot changes any)."""
+        with self.lock:
+            self.links.setdefault(deal_id, []).append(contact_id)
+            self._touch(deal_id)
+
+    def unlink(self, deal_id: str, contact_id: str) -> None:
+        """Remove the link; the deal's last-modified time moves to `now` (measured live, as `link`)."""
+        with self.lock:
+            self.links[deal_id].remove(contact_id)
+            self._touch(deal_id)
+
+    def _touch(self, deal_id: str) -> None:
+        rec = self.records["deals"][deal_id]
+        rec.props["hs_lastmodifieddate"] = ms(self.now)
+        rec.updated = self.now
+
+    def add_deals(self, n: int, start: int = 6_000_000) -> None:
+        """Add n deals with ids from `start` on, all modified at `now`, linked to nobody."""
+        with self.lock:
+            for i in range(n):
+                self._add(
+                    "deals", str(start + i), self.now, self.now,
+                    {"dealname": f"Extra deal {i}", "dealstage": "request", "pipeline": "default",
+                     "hubspot_owner_id": None, "closedate": None, "amount": None},
+                )  # fmt: skip
 
     def archive(self, object_type: str, id_: str) -> None:
         with self.lock:
@@ -513,10 +568,81 @@ def list_properties(state: HubSpotState, object_type: str) -> dict[str, Any]:
     }
 
 
+def batch_read_associations(
+    state: HubSpotState, body: dict[str, Any]
+) -> tuple[int, dict[str, Any]]:
+    """Deals to contacts. Status 207 and the body shape are as observed live; the order of
+    `results` and `to`, the text of `message`, the values of `status` and the times, and the
+    answer for an id that is no live deal are NOT measured (here: input order, link order, and an
+    id that is no live deal gets the same no-associations error)."""
+    inputs = body.get("inputs")
+    if not isinstance(inputs, list) or len(inputs) > MAX_ASSOCIATION_INPUTS:
+        raise ApiError(400)
+    ids: list[str] = []
+    for item in inputs:
+        if not isinstance(item, dict) or not isinstance(item.get("id"), str):
+            raise ApiError(400)
+        ids.append(item["id"])
+    state.association_asks.append(ids)
+    deals = state.records["deals"]
+    type_ = {
+        "category": "HUBSPOT_DEFINED", "typeId": 3, "label": None,
+        "fromObjectTypeId": "0-3", "toObjectTypeId": "0-1",
+    }  # fmt: skip
+    results: list[dict[str, Any]] = []
+    errors: list[dict[str, Any]] = []
+    for id_ in ids:
+        contacts = state.links.get(id_, []) if id_ in deals and not deals[id_].archived else []
+        if contacts:
+            results.append({
+                "from": {"id": id_},
+                "to": [{"toObjectId": int(c), "associationTypes": [dict(type_)]} for c in contacts],
+            })  # fmt: skip
+        else:
+            errors.append({
+                "status": "error",
+                "category": "OBJECT_NOT_FOUND",
+                "subCategory": NO_ASSOCIATIONS,
+                "message": f"No associations found for deal {id_}.",
+                "context": {
+                    "fromObjectId": [id_], "fromObjectType": ["deal"], "toObjectType": ["contact"],
+                },
+            })  # fmt: skip
+    payload = {
+        "completedAt": ms(state.now), "status": "COMPLETE", "startedAt": ms(state.now),
+        "results": results, "errors": errors, "numErrors": len(errors),
+    }  # fmt: skip
+    if state.rewrite_associations is not None:
+        return state.rewrite_associations(207, payload)
+    return 207, payload
+
+
 def route(
     state: HubSpotState, method: str, path: str, query: dict[str, list[str]], body: bytes, base: str
-) -> dict[str, Any]:
+) -> tuple[int, dict[str, Any]]:
     parts = path.strip("/").split("/")
+    if method == "POST" and parts == [
+        "crm", "associations", API_VERSION, "deals", "contacts", "batch", "read"
+    ]:  # fmt: skip
+        try:
+            parsed = json.loads(body or b"{}")
+        except ValueError:
+            raise ApiError(400) from None
+        if not isinstance(parsed, dict):
+            raise ApiError(400)
+        return batch_read_associations(state, parsed)
+    return 200, _route_json(state, method, path, parts, query, body, base)
+
+
+def _route_json(
+    state: HubSpotState,
+    method: str,
+    path: str,
+    parts: list[str],
+    query: dict[str, list[str]],
+    body: bytes,
+    base: str,
+) -> dict[str, Any]:
     if (
         method == "POST"
         and len(parts) == 5
@@ -563,6 +689,8 @@ class _Handler(BaseHTTPRequestHandler):
         state = server.state
         url = urlsplit(self.path)
         body = self.rfile.read(int(self.headers.get("Content-Length") or 0))
+        with state.lock:
+            state.requests.append((method, url.path))
         try:
             if self.headers.get("Authorization") != f"Bearer {server.token}":
                 raise ApiError(
@@ -576,8 +704,8 @@ class _Handler(BaseHTTPRequestHandler):
             state.run_hooks()
             base = f"http://{self.headers.get('Host')}"
             with state.lock:
-                payload = route(state, method, url.path, parse_qs(url.query), body, base)
-            self._send(200, payload, {})
+                status, payload = route(state, method, url.path, parse_qs(url.query), body, base)
+            self._send(status, payload, {})
         except ApiError as e:
             self._send(e.status, e.body, e.headers)
 

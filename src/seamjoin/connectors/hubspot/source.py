@@ -5,6 +5,7 @@ rows: dlt creates a table only from data, and an account with no contacts or own
 otherwise have no table for reconciliation and `core` to read, so every sync failed."""
 
 from collections.abc import Iterator
+from datetime import datetime
 from typing import Any
 
 import dlt
@@ -74,6 +75,66 @@ def changed(
     return read
 
 
+LINKS_TABLE = "hubspot_deal_contacts"
+LINKS_COLUMNS = {"deal_id": "text", "deal_modified": "timestamp", "contact_ids": "json"}
+
+
+def deal_links(hub: HubSpot, deals: list[tuple[str, datetime | None]]) -> DltResource:
+    """One row per deal in `deals` (id and the last-modified time raw holds for it): the ids of
+    its linked contacts as a JSON list, empty when it has none, replacing the deal's earlier row.
+    A row per deal, not per link, so that a removed link and a deal left with no links replace
+    the row instead of leaving the old one behind. `deal_modified` is what a later sync compares
+    with raw (see `deals_to_link`). The table exists after the first load, with or without rows."""
+
+    @dlt.resource(
+        name=LINKS_TABLE,
+        primary_key="deal_id",
+        write_disposition="merge",
+        columns=columns(LINKS_COLUMNS),
+    )
+    def read() -> Iterator[Any]:
+        yield dlt.mark.materialize_table_schema()
+        links = hub.deal_contacts([i for i, _ in deals])  # in batches, one request each
+        for deal_id, modified in deals:
+            yield {"deal_id": deal_id, "deal_modified": modified, "contact_ids": links[deal_id]}
+
+    return read
+
+
+def deals_to_link(conn: Any) -> list[tuple[str, datetime | None]]:
+    """Deals in raw whose links were not read at the last-modified time raw holds now: those with
+    no row yet (every deal of a deployment from before links were read), and those changed since
+    their row was written. This relies on a link change moving the deal's last-modified time.
+    Measured live (2026-12-21): one deal, one link and one unlink, made in the HubSpot interface from
+    the deal's side, each changed it (only id, hs_lastmodifieddate and the association count were
+    read). Not measured: linking from the contact side, through the API, a contact merge, whether
+    other deal properties change, and whether the association read can lag behind the deal's time;
+    a link change that does not move it is not seen until the deal changes. Compared with
+    `IS DISTINCT FROM`: with no row, the time is NULL, which differs from any time raw holds."""
+    with conn.cursor() as cur:
+        cur.execute(
+            f"SELECT d.id, d.hs_lastmodifieddate FROM raw.hubspot_deals d"
+            f" LEFT JOIN raw.{LINKS_TABLE} l ON l.deal_id = d.id"
+            " WHERE l.deal_modified IS DISTINCT FROM d.hs_lastmodifieddate"
+            " ORDER BY d.id"
+        )
+        rows: list[tuple[str, datetime | None]] = cur.fetchall()
+    # Committed so the read holds no lock the load's ALTER TABLE would wait for (not covered by
+    # a test).
+    conn.commit()
+    return rows
+
+
+def drop_orphan_links(conn: Any) -> None:
+    """Link rows of deals raw no longer holds (reconciliation deleted the deal). Not needed for
+    `core.deal_contacts`, which joins the deals; kept so raw does not keep ids of deleted deals."""
+    with conn.cursor() as cur:
+        cur.execute(
+            f"DELETE FROM raw.{LINKS_TABLE} WHERE deal_id NOT IN (SELECT id FROM raw.hubspot_deals)"
+        )
+    conn.commit()
+
+
 def resources(hub: HubSpot, upper_ms: int) -> list[DltResource]:
     """`upper_ms` is fixed for the whole sync; the cursor moves to it only after a good load."""
     owners = dlt.resource(
@@ -98,7 +159,13 @@ def resources(hub: HubSpot, upper_ms: int) -> list[DltResource]:
             }
         ),
     )
-    return [changed(hub, "contacts", upper_ms), changed(hub, "deals", upper_ms), owners, stages]
+    return [
+        changed(hub, "contacts", upper_ms),
+        changed(hub, "deals", upper_ms),
+        owners,
+        stages,
+        deal_links(hub, []),  # only the empty table: `deals_to_link` reads it, rows come after
+    ]
 
 
 def reread(hub: HubSpot, since_ms: dict[str, int], upper_ms: int) -> list[DltResource]:

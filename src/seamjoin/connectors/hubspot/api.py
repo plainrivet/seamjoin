@@ -9,6 +9,15 @@ Facts this relies on (developers.hubspot.com, read 2026-12-19, and a live test a
   5 requests per second per account (api-reference/search/guide);
 - list: at most 100 per page (measured live: "You can only request at most 100 objects in
   one request.");
+- association batch read, deals to contacts (documented limit 1,000 inputs per request; the
+  documentation says the search endpoint returns no associations, not checked live). Live test
+  account, 2026-12-21: the answer is HTTP 207 with `results` (one per deal that has contacts:
+  `from.id` a string, `to` entries with `toObjectId` an int) and `errors` (one per deal without
+  contacts, category OBJECT_NOT_FOUND, subCategory crm.associations.NO_ASSOCIATIONS_FOUND, the
+  deal's id in `context.fromObjectId`). Not measured: a status other than 207 (200 is accepted on
+  the same body), `paging` inside a result (stops the sync), how many `to` entries come before
+  paging, rate limits of this endpoint. That a link change moves the deal's last-modified time is
+  measured only in part: see `deals_to_link` in source.py;
 - a requested property that does not exist is silently left out of the response (measured
   live) - so a renamed or removed field must be caught here, by name: `check_fields` compares
   the configured fields with HubSpot's property list at the start of every sync (path and
@@ -28,6 +37,8 @@ from seamjoin.config import Config, ConfigError
 API_VERSION = "2026-09"
 SEARCH_PAGE = 200
 LIST_PAGE = 100
+ASSOCIATION_BATCH = 1000  # documented limit of inputs per association batch read
+NO_ASSOCIATIONS = ("OBJECT_NOT_FOUND", "crm.associations.NO_ASSOCIATIONS_FOUND")
 SEARCH_INTERVAL_S = 0.2  # 5 searches per second per account
 
 HUBSPOT_API = "https://api.hubapi.com"
@@ -51,12 +62,14 @@ class HubSpot:
         *,
         search_page: int = SEARCH_PAGE,
         search_interval_s: float = SEARCH_INTERVAL_S,
+        association_batch: int = ASSOCIATION_BATCH,
         backoff_factor: float = 1,
         max_attempts: int = 6,
     ) -> None:
         self.fields, token, self.base = settings(config)
         self.search_page = search_page
         self.search_interval_s = search_interval_s
+        self.association_batch = association_batch
         # dlt's client retries 429 and 5xx, honouring Retry-After when the server sends it
         # (HubSpot's documentation does not say it does) and backing off exponentially otherwise.
         self.http = Client(
@@ -156,6 +169,18 @@ class HubSpot:
             out[item["id"]] = epoch_ms(item["properties"][prop])
         return out
 
+    def deal_contacts(self, deal_ids: list[str]) -> dict[str, list[str]]:
+        """Per deal id, the ids of its linked contacts (empty for a deal with none), in batches of
+        `association_batch` ids, one request each. Every input must be accounted for exactly once
+        in `results` or `errors`; anything else stops the sync (see `_association_links`)."""
+        out: dict[str, list[str]] = {}
+        for start in range(0, len(deal_ids), self.association_batch):
+            batch = deal_ids[start : start + self.association_batch]
+            path = f"/crm/associations/{API_VERSION}/deals/contacts/batch/read"
+            resp = self.http.post(f"{self.base}{path}", json={"inputs": [{"id": i} for i in batch]})
+            out |= _association_links(batch, resp.status_code, resp.json())
+        return out
+
     def owners(self) -> Iterator[dict[str, Any]]:
         for o in self._list(f"/crm/owners/{API_VERSION}", {}):
             yield {
@@ -237,3 +262,69 @@ def flatten(object_type: str, properties: tuple[str, ...], item: dict[str, Any])
             "response (renamed or removed in HubSpot, or misspelled in seamjoin.toml?)"
         )
     return {"id": item["id"], **{p: props[p] for p in properties}}
+
+
+def _association_links(batch: list[str], status: int, body: Any) -> dict[str, list[str]]:
+    """One batch answer checked against the ids asked for: a deal's contacts from `results`, no
+    contacts from the "no associations" error, and anything else a SyncError naming what and
+    where (the batch's first deal, the deal, or the answer's key)."""
+    where = f"HubSpot deal-contact associations (batch of {len(batch)} from deal {batch[0]})"
+
+    def bad(what: str) -> SyncError:
+        return SyncError(f"{where}: {what}")
+
+    if status not in (200, 207):
+        raise bad(f"unexpected HTTP status {status}")
+    if not isinstance(body, dict) or not isinstance(body.get("results"), list):
+        raise bad("the answer has no `results` list")
+    errors = body.get("errors", [])
+    if not isinstance(errors, list):
+        raise bad("`errors` is not a list")
+    asked, found = set(batch), {}
+    for result in body["results"]:
+        origin = result.get("from") if isinstance(result, dict) else None
+        deal = origin.get("id") if isinstance(origin, dict) else None
+        if not isinstance(deal, str):
+            raise bad("a result has no string from.id")
+        if deal not in asked:
+            raise bad(f"deal {deal} was not asked for")
+        if deal in found:
+            raise bad(f"deal {deal} appears twice in `results`")
+        if "paging" in result:
+            raise bad(f"deal {deal}: the result carries paging; its links are not all read")
+        to = result.get("to")
+        if not isinstance(to, list):
+            raise bad(f"deal {deal}: `to` is not a list")
+        ids = []
+        for entry in to:
+            target = entry.get("toObjectId") if isinstance(entry, dict) else None
+            if not isinstance(target, int) or isinstance(target, bool):
+                raise bad(f"deal {deal}: a `to` entry has no integer toObjectId")
+            ids.append(str(target))
+        found[deal] = list(dict.fromkeys(ids))
+    for error in errors:
+        if not isinstance(error, dict):
+            raise bad("an entry of `errors` is not an object")
+        kind = (error.get("category"), error.get("subCategory"))
+        context = error.get("context")
+        from_ids = context.get("fromObjectId") if isinstance(context, dict) else None
+        if kind != NO_ASSOCIATIONS:
+            raise bad(
+                f"error {kind[0]} / {kind[1]} for deal(s) {from_ids} (status {error.get('status')})"
+            )
+        if (
+            not isinstance(from_ids, list)
+            or not from_ids
+            or not all(isinstance(i, str) for i in from_ids)
+        ):
+            raise bad("a no-associations error has no context.fromObjectId list of strings")
+        for deal in from_ids:
+            if deal not in asked:
+                raise bad(f"deal {deal} was not asked for")
+            if deal in found:
+                raise bad(f"deal {deal} is in `results` and in `errors`, or twice in `errors`")
+            found[deal] = []
+    missing = [i for i in batch if i not in found]
+    if missing:
+        raise bad(f"deal {missing[0]} is in neither `results` nor `errors` ({len(missing)} such)")
+    return found

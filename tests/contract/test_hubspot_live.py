@@ -5,7 +5,7 @@ people) and the token must not reach output. pytest prints far more than the mes
 every frame, library frames with headers, locals with -l), so conftest.py replaces the report of
 every failure here with the exception type and the first line of its message, and drops captured
 output; tests/test_contract_output.py measures it without a network. Limit: `--noconftest` turns
-it off. At most 10 live calls per run (this file makes 8).
+it off. At most 10 live calls per run (this file makes 10).
 """
 
 import json
@@ -186,3 +186,37 @@ def test_error_shapes(token: str, emulator_base: str, body: dict[str, Any]) -> N
         live_mentions, emu_mentions = "10000" in live["message"], "10000" in emu["message"]
         assert live_mentions, "live message no longer mentions 10000"
         assert emu_mentions, "emulator message no longer mentions 10000"
+
+
+def test_association_batch_read_shape(token: str, emulator_base: str) -> None:
+    """Two live calls in either path: the newest deal's id, then the batch read for it (a skip
+    after the search makes one, so the file makes 10 live calls, 9 if this test skips). The live
+    account has three deals, one with one linked contact; the newest may be any of them. A deal
+    with contacts is compared with an emulator deal that has one, a deal without contacts (an
+    `errors` entry) with an id the emulator does not hold, which it answers the same way."""
+    _, deals = fetch(LIVE_BASE, token, "POST", search_path("deals"), DEAL_SEARCH)
+    if not deals.get("results"):
+        pytest.skip("contract not checked for associations: live account has no deals")
+    path = f"/crm/associations/{API_VERSION}/deals/contacts/batch/read"
+    live_status, live = fetch(
+        LIVE_BASE, token, "POST", path, {"inputs": [{"id": deals["results"][0]["id"]}]}
+    )
+    linked = bool(live.get("results"))
+    # The emulator's own deals: every demo deal is linked to one contact; an id it does not hold
+    # gets the no-associations error.
+    emu_id = generate(1, datetime.now(UTC)).deals[0].id if linked else "999999999"
+    emu_status, emu = fetch(
+        emulator_base, "emulator-token", "POST", path, {"inputs": [{"id": emu_id}]}
+    )
+    assert live_status == emu_status, f"status differs: live {live_status}, emulator {emu_status}"
+    assert sorted(live) == sorted(emu), "answer key sets differ"
+    assert_same_shape(live, emu)
+    for entry in live.get("results", []):
+        assert isinstance(entry["from"]["id"], str), "from.id is not a string"
+        assert all(isinstance(t["toObjectId"], int) for t in entry["to"]), "toObjectId not an int"
+    for error in live.get("errors", []):
+        assert error["category"] == "OBJECT_NOT_FOUND", "error category differs"
+        assert error["subCategory"] == "crm.associations.NO_ASSOCIATIONS_FOUND", (
+            "subCategory differs"
+        )
+    assert live.get("results") or live.get("errors"), "the deal is in neither results nor errors"

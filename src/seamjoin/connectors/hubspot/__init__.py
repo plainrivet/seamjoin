@@ -7,7 +7,13 @@ from typing import Any
 from seamjoin.config import Config
 from seamjoin.connectors.hubspot.api import OBJECTS, HubSpot, SyncError, settings
 from seamjoin.connectors.hubspot.reconcile import reconcile
-from seamjoin.connectors.hubspot.source import reread, resources
+from seamjoin.connectors.hubspot.source import (
+    deal_links,
+    deals_to_link,
+    drop_orphan_links,
+    reread,
+    resources,
+)
 from seamjoin.meta import Run
 
 __all__ = [
@@ -29,9 +35,10 @@ def sync(
     upper_ms: int,
     clients: Mapping[str, Any],
 ) -> list[Run]:
-    """Load changes, reconcile, read lost records once more and reconcile again; returns the
-    runs of the last check. `load` runs dlt resources into `raw`; `clients["hub"]`, when given,
-    is used instead of a HubSpot built from config (tests set paging and pacing)."""
+    """Load changes, reconcile, read lost records once more and reconcile again; then read the
+    contact links of the deals that need it. Returns the runs of the last check. `load` runs dlt
+    resources into `raw`; `clients["hub"]`, when given, is used instead of a HubSpot built from
+    config (tests set paging and pacing)."""
     hub = clients.get("hub") or HubSpot(config)
     hub.check_fields()
     load(resources(hub, upper_ms))
@@ -44,4 +51,12 @@ def sync(
     if since:
         load(reread(hub, since, upper_ms))
         runs = reconcile(hub, conn, upper_ms)
+    # Links last, for the deals the last check left in raw: a deal it deleted is not asked for,
+    # a deal the second read brought in is. A failure here comes after the checks wrote their ok
+    # rows: sync.run then records failure rows (ok false, the error), but the data-as-of time
+    # business.freshness shows comes from the ok rows, so for the links it is overstated.
+    pending = deals_to_link(conn)
+    if pending:
+        load([deal_links(hub, pending)])
+    drop_orphan_links(conn)
     return runs

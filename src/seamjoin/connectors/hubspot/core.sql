@@ -18,3 +18,13 @@ SELECT d.id AS deal_id, d.dealname AS name, d.dealstage AS stage, s.label AS sta
        d.createdate AS created_at, d.hs_lastmodifieddate AS last_changed_at
 FROM raw.hubspot_deals d
 LEFT JOIN raw.hubspot_deal_stages s ON s.pipeline_id = d.pipeline AND s.id = d.dealstage;
+
+-- One row per deal and linked contact. Both sides are joined to what raw holds, so a deal or a
+-- contact that reconciliation removed leaves no row, and a link to a contact raw does not hold
+-- (yet) is not shown.
+CREATE VIEW core.deal_contacts AS
+SELECT d.id AS deal_id, c.id AS person_id
+FROM raw.hubspot_deal_contacts l
+JOIN raw.hubspot_deals d ON d.id = l.deal_id
+CROSS JOIN LATERAL jsonb_array_elements_text(l.contact_ids) AS link(contact_id)
+JOIN raw.hubspot_contacts c ON c.id = link.contact_id;

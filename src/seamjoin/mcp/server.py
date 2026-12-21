@@ -9,7 +9,7 @@ connection sets its own statement_timeout and read-only mode, so a role default 
 does not lift them.
 
 Answers carry "data as of" (the latest sync that finished its check) and a warning as their first
-field when the latest sync failed before its check, its check found lost records, or HubSpot
+field when the latest sync failed (before its check, or reading links after it), its check found lost records, or HubSpot
 returned an empty list. Errors come back as tool errors with a plain reason and the error's
 class only: no database or exception text reaches the model. One audit line per call goes to
 stderr: tool, arguments, row count, duration, outcome - no values from the data. Every exception

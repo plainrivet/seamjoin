@@ -531,3 +531,83 @@ def test_property_list_names_the_schema_and_drops_a_dropped_property(hub: Hub) -
     hub.state.drop_property("contacts", "phone")
     _, _, after = hub.call("GET", path)
     assert "phone" not in {p["name"] for p in after["results"]}
+
+
+ASSOCIATIONS = f"/crm/associations/{API_VERSION}/deals/contacts/batch/read"
+# Key sets of the batch read, observed on a live test account on 2026-12-21.
+ASSOCIATION_KEYS = {"completedAt", "status", "startedAt", "results", "errors", "numErrors"}
+TYPE_KEYS = {"category", "typeId", "label", "fromObjectTypeId", "toObjectTypeId"}
+ERROR_KEYS = {"status", "category", "subCategory", "message", "context"}
+
+
+def test_association_batch_read_answers_207_with_the_observed_shape(hub: Hub) -> None:
+    linked = ACTIVE_DEALS[0]
+    unlinked = "6000000"
+    hub.state.add_deals(1)
+    status, _, body = hub.call(
+        "POST", ASSOCIATIONS, {"inputs": [{"id": linked.id}, {"id": unlinked}]}
+    )
+    assert status == 207
+    assert set(body) == ASSOCIATION_KEYS
+    assert all(isinstance(body[k], str) for k in ("completedAt", "status", "startedAt"))
+    [result] = body["results"]
+    assert result["from"] == {"id": linked.id}  # a string
+    [to] = result["to"]
+    assert to["toObjectId"] == int(linked.contact_id)  # an int
+    assert set(to) == {"toObjectId", "associationTypes"}
+    [kind] = to["associationTypes"]
+    assert set(kind) == TYPE_KEYS and kind["label"] is None and isinstance(kind["typeId"], int)
+    [error] = body["errors"]  # a deal with no contacts: only here, not an empty `to`
+    assert set(error) == ERROR_KEYS
+    assert error["category"] == "OBJECT_NOT_FOUND"
+    assert error["subCategory"] == "crm.associations.NO_ASSOCIATIONS_FOUND"
+    assert error["context"] == {
+        "fromObjectId": [unlinked], "fromObjectType": ["deal"], "toObjectType": ["contact"],
+    }  # fmt: skip
+    assert body["numErrors"] == 1
+
+
+def test_association_batch_read_takes_1000_inputs_not_1001_and_needs_the_token(hub: Hub) -> None:
+    ids = [{"id": ACTIVE_DEALS[0].id}] * 1000
+    assert hub.call("POST", ASSOCIATIONS, {"inputs": ids})[0] == 207
+    assert hub.call("POST", ASSOCIATIONS, {"inputs": [*ids, ids[0]]})[0] == 400
+    assert hub.call("POST", ASSOCIATIONS, {"inputs": [{"id": 5}]})[0] == 400
+    assert hub.call("POST", ASSOCIATIONS, {"inputs": [{"id": "1"}]}, token=None)[0] == 401
+
+
+def test_search_items_carry_no_associations_and_a_link_moves_the_last_modified_time(
+    hub: Hub,
+) -> None:
+    deal = ACTIVE_DEALS[0]
+    props = ["dealname", "dealstage", "pipeline", "hubspot_owner_id"]
+
+    def item() -> dict[str, Any]:
+        _, payload = hub.search(
+            "deals",
+            {"limit": 1, "properties": props, "filterGroups": [{"filters": [
+                {"propertyName": "hs_object_id", "operator": "EQ", "value": deal.id}]}]},
+        )  # fmt: skip
+        return payload["results"][0]  # type: ignore[no-any-return]
+
+    before = item()
+    assert not any("associations" in k for k in before)
+    hub.state.set_now(NOW + timedelta(hours=1))
+    spare = next(c.id for c in COMPANY.contacts if c.id != deal.contact_id)
+    hub.state.link(deal.id, spare)
+    linked = item()
+    assert linked["properties"].pop("hs_lastmodifieddate") != before["properties"].pop(
+        "hs_lastmodifieddate"
+    )
+    assert linked["properties"] == before["properties"]
+    hub.state.set_now(NOW + timedelta(hours=2))
+    hub.state.unlink(deal.id, spare)
+    unlinked = item()
+    assert unlinked["properties"]["hs_lastmodifieddate"] == "2026-12-19T10:00:00.000Z"
+    _, _, body = hub.call("POST", ASSOCIATIONS, {"inputs": [{"id": deal.id}]})
+    assert [t["toObjectId"] for t in body["results"][0]["to"]] == [int(deal.contact_id)]
+
+
+def test_the_emulator_counts_the_requests_it_receives(hub: Hub) -> None:
+    hub.call("POST", ASSOCIATIONS, {"inputs": []})
+    hub.call("GET", f"/crm/owners/{API_VERSION}")
+    assert hub.state.requests == [("POST", ASSOCIATIONS), ("GET", f"/crm/owners/{API_VERSION}")]

@@ -144,12 +144,12 @@ def test_second_sync_reads_only_changes(conn: Any, state: HubSpotState, config: 
     with conn.cursor() as cur:
         cur.execute(
             "SELECT id, dealname FROM raw.hubspot_deals WHERE _dlt_load_id = "
-            "(SELECT max(load_id) FROM raw._dlt_loads)"
+            "(SELECT max(_dlt_load_id) FROM raw.hubspot_deals)"  # the links load comes after
         )
         assert cur.fetchall() == [(deal, "Renamed")]
         cur.execute(
             "SELECT count(*) FROM raw.hubspot_contacts WHERE _dlt_load_id = "
-            "(SELECT max(load_id) FROM raw._dlt_loads)"
+            "(SELECT max(_dlt_load_id) FROM raw.hubspot_deals)"
         )
         assert cur.fetchone()[0] == 0
 
@@ -562,7 +562,8 @@ def test_a_second_sync_at_once_refuses_and_the_first_finishes(
     assert_in_step(conn, state, got[0])
     with conn.cursor() as cur:
         cur.execute("SELECT count(*) FROM raw._dlt_loads")
-        assert cur.fetchone() == (1,)  # one load: as a single sync
+        # two loads: changes, then links (a first sync has deals to link)
+        assert cur.fetchone() == (2,)
         cur.execute("SELECT object, ok, error FROM meta.sync_runs ORDER BY id")
         assert cur.fetchall() == [
             (sync.REFUSED, False, "SyncAlreadyRunning"), ("contacts", True, None),
@@ -718,7 +719,7 @@ def test_the_command_reads_the_folder_and_its_env_file(
     lines = status.stdout.splitlines()
     assert [line.split(":")[0] for line in lines[:2]] == ["hubspot contacts", "hubspot deals"]
     assert all(line.endswith(": ok") for line in lines[:2])
-    assert lines[-1].startswith("Not stored: a failure after the last check")
+    assert lines[-1].startswith("Not stored: a failure while rebuilding the views")
 
 
 def test_an_added_field_reaches_existing_rows(
@@ -762,3 +763,357 @@ def test_a_configuration_error_writes_nothing_to_meta(conn: Any, config: Config)
     with conn.cursor() as cur:
         cur.execute("SELECT count(*) FROM meta.sync_runs")
         assert cur.fetchone() == before
+
+
+# Deal to contact links: raw.hubspot_deal_contacts, core.deal_contacts.
+
+BATCH_READ = "/batch/read"
+FIRST_LINKS = {(d.id, d.contact_id) for d in COMPANY.deals if not d.archived}
+LATER = SYNC_MS + 3_600_000  # a sync after a change made at SYNC_AT
+LATER2 = SYNC_MS + 2 * 3_600_000
+
+
+def association_requests(state: HubSpotState) -> int:
+    return sum(1 for method, path in state.requests if method == "POST" and BATCH_READ in path)
+
+
+def deal_links(conn: Any) -> set[tuple[str, str]]:
+    with conn.cursor() as cur:
+        cur.execute("SELECT deal_id, person_id FROM core.deal_contacts")
+        got = set(cur.fetchall())
+    conn.commit()  # a read left open would hold the lock the next sync needs
+    return got
+
+
+def test_links_reach_core_one_row_per_deal_and_contact(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    deal = min(source_ids(state, "deals"))
+    spare = max(source_ids(state, "contacts"))
+    state.link(deal, spare)  # two contacts on one deal
+    assert_in_step(conn, state, run(config))
+    expected = FIRST_LINKS | {(deal, spare)}
+    assert deal_links(conn) == expected
+    with conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM core.deal_contacts")
+        assert cur.fetchone() == (len(expected),)  # no duplicate rows
+        cur.execute(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema = 'core'"
+            " AND table_name = 'deal_contacts' ORDER BY ordinal_position"
+        )
+        assert [r[0] for r in cur.fetchall()] == ["deal_id", "person_id"]
+    conn.commit()
+
+
+def test_a_link_added_or_removed_alone_shows_after_the_next_sync(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    run(config)
+    deal = min(source_ids(state, "deals"))
+    first = next(c for d, c in FIRST_LINKS if d == deal)
+    other = next(c for c in sorted(source_ids(state, "contacts")) if c != first)
+    before = state.records["deals"][deal].props["dealname"]
+    state.set_now(SYNC_AT)
+    state.link(deal, other)  # nothing else about the deal changes
+    assert state.records["deals"][deal].props["dealname"] == before
+    run(config, at_ms=LATER)
+    assert deal_links(conn) == FIRST_LINKS | {(deal, other)}
+    state.set_now(SYNC_AT + timedelta(hours=1))
+    state.unlink(deal, first)
+    run(config, at_ms=LATER2)
+    assert deal_links(conn) == (FIRST_LINKS - {(deal, first)}) | {(deal, other)}
+    state.set_now(SYNC_AT + timedelta(hours=2))
+    state.unlink(deal, other)  # the deal ends with no links: its row is replaced, not kept
+    run(config, at_ms=LATER2 + 3_600_000)
+    assert deal_links(conn) == FIRST_LINKS - {(deal, first)}
+
+
+def test_a_deployment_from_before_links_gets_every_deals_links(
+    conn: Any, state: HubSpotState, config: Config, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = hubspot.resources
+    with monkeypatch.context() as earlier:  # the version before links: no link table, no read
+        earlier.setattr(
+            hubspot, "resources", lambda *a: [r for r in real(*a) if "deal_contacts" not in r.name]
+        )
+        earlier.setattr(hubspot, "deals_to_link", lambda _: [])
+        earlier.setattr(hubspot, "drop_orphan_links", lambda _: None)
+        earlier.setattr(sync.layers, "build", lambda *_: False)  # its views read the new table
+        run(config)
+    with conn.cursor() as cur:
+        cur.execute("SELECT to_regclass('raw.hubspot_deal_contacts')")
+        assert cur.fetchone() == (None,)
+    conn.commit()
+    run(config, at_ms=LATER)  # no deal changed since
+    assert association_requests(state) == 1
+    assert deal_links(conn) == FIRST_LINKS
+
+
+def test_a_deal_or_contact_reconciliation_removed_leaves_no_row(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    run(config)
+    first, second = sorted(FIRST_LINKS)[:2]
+    gone_deal, gone_contact = first[0], second[1]
+    state.archive("deals", gone_deal)
+    state.delete("contacts", gone_contact)
+    state.set_now(SYNC_AT)
+    run(config, at_ms=LATER)
+    got = deal_links(conn)
+    assert got == {(d, c) for d, c in FIRST_LINKS if d != gone_deal and c != gone_contact}
+    assert not any(d == gone_deal or c == gone_contact for d, c in got)
+
+
+@pytest.mark.parametrize(("changed", "requests"), [(0, 0), (3, 1), (1000, 1), (1001, 2)])
+def test_requests_per_sync_are_changed_deals_over_1000_rounded_up(
+    conn: Any, state: HubSpotState, config: Config, changed: int, requests: int
+) -> None:
+    state.add_deals(1200)
+    total = len(source_ids(state, "deals"))
+    run(config)
+    assert association_requests(state) == -(-total // 1000) == 2  # the first sync reads every deal
+    state.set_now(SYNC_AT)
+    for deal in sorted(source_ids(state, "deals"))[:changed]:
+        state.update("deals", deal, dealname="Renamed")
+    before = association_requests(state)
+    run(config, at_ms=LATER)
+    assert association_requests(state) - before == requests
+
+
+def test_a_first_sync_of_2540_deals_makes_three_requests(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    state.add_deals(2500)
+    assert len(source_ids(state, "deals")) == 2540
+    run(config)
+    assert association_requests(state) == 3
+
+
+def test_a_sync_with_nothing_changed_makes_no_association_request(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    run(config)
+    before = association_requests(state)
+    run(config, at_ms=LATER)
+    assert association_requests(state) == before
+
+
+def drop_error(_: int, p: dict[str, Any]) -> tuple[int, Any]:
+    p["errors"].pop()  # a deal asked for, answered nowhere
+    return 207, p
+
+
+def drop_result(_: int, p: dict[str, Any]) -> tuple[int, Any]:
+    p["results"].pop()
+    return 207, p
+
+
+def edit_result(key: str, value: Any) -> Any:
+    def edit(status: int, p: dict[str, Any]) -> tuple[int, Any]:
+        p["results"][0][key] = value
+        return status, p
+
+    return edit
+
+
+def edit_to(value: Any) -> Any:
+    def edit(status: int, p: dict[str, Any]) -> tuple[int, Any]:
+        p["results"][0]["to"][0]["toObjectId"] = value
+        return status, p
+
+    return edit
+
+
+def edit_error(key: str, value: Any) -> Any:
+    def edit(status: int, p: dict[str, Any]) -> tuple[int, Any]:
+        p["errors"][0][key] = value
+        return status, p
+
+    return edit
+
+
+def edit_top(key: str, value: Any) -> Any:
+    def edit(status: int, p: dict[str, Any]) -> tuple[int, Any]:
+        p[key] = value
+        return status, p
+
+    return edit
+
+
+def doubled_result(status: int, p: dict[str, Any]) -> tuple[int, Any]:
+    p["results"].append(p["results"][0])
+    return status, p
+
+
+def result_also_in_errors(status: int, p: dict[str, Any]) -> tuple[int, Any]:
+    p["errors"][0]["context"]["fromObjectId"] = [p["results"][0]["from"]["id"]]
+    return status, p
+
+
+def unasked_result(status: int, p: dict[str, Any]) -> tuple[int, Any]:
+    p["results"][0]["from"]["id"] = "1"
+    return status, p
+
+
+def with_status(code: int) -> Any:
+    return lambda _, p: (code, p)
+
+
+def no_context_ids(status: int, p: dict[str, Any]) -> tuple[int, Any]:
+    p["errors"][0]["context"]["fromObjectId"] = []
+    return status, p
+
+
+def unasked_error(status: int, p: dict[str, Any]) -> tuple[int, Any]:
+    p["errors"][0]["context"]["fromObjectId"] = ["1"]
+    return status, p
+
+
+def string_ids_error(status: int, p: dict[str, Any]) -> tuple[int, Any]:
+    p["errors"][0]["context"]["fromObjectId"] = [5]
+    return status, p
+
+
+def doubled_error(status: int, p: dict[str, Any]) -> tuple[int, Any]:
+    p["errors"].append(p["errors"][0])
+    return status, p
+
+
+GUARDS = {
+    "status 202": (with_status(202), "unexpected HTTP status 202"),
+    "no results list": (edit_top("results", {}), "no `results` list"),
+    "errors not a list": (edit_top("errors", {}), "`errors` is not a list"),
+    "from.id not a string": (edit_result("from", {"id": 5}), "no string from.id"),
+    "result not asked for": (unasked_result, "was not asked for"),
+    "result twice": (doubled_result, "appears twice in `results`"),
+    "result with paging": (edit_result("paging", {"next": {"after": "x"}}), "carries paging"),
+    "to not a list": (edit_result("to", {}), "`to` is not a list"),
+    "toObjectId a string": (edit_to("5"), "no integer toObjectId"),
+    "toObjectId a bool": (edit_to(True), "no integer toObjectId"),
+    "toObjectId missing": (edit_to(None), "no integer toObjectId"),
+    "error not an object": (edit_top("errors", ["x"]), "not an object"),
+    "another error category": (edit_error("category", "VALIDATION_ERROR"), "VALIDATION_ERROR"),
+    "another error subcategory": (edit_error("subCategory", "crm.other"), "crm.other"),
+    "no deal ids in an error": (no_context_ids, "no context.fromObjectId"),
+    "ids of an error not strings": (string_ids_error, "no context.fromObjectId"),
+    "error for a deal not asked for": (unasked_error, "was not asked for"),
+    "deal in results and errors": (result_also_in_errors, "in `results` and in `errors`"),
+    "deal twice in errors": (doubled_error, "in `results` and in `errors`, or twice"),
+    "deal in neither": (drop_error, "is in neither"),
+}
+
+
+@pytest.mark.parametrize("name", GUARDS)
+def test_an_answer_the_sync_does_not_understand_is_a_sync_error_naming_it(
+    state: HubSpotState, config: Config, name: str
+) -> None:
+    change, message = GUARDS[name]
+    linked = min(d for d, _ in FIRST_LINKS)
+    unlinked = "6000000"
+    state.add_deals(1)
+    state.rewrite_associations = change
+    with pytest.raises(hubspot.SyncError, match="deal-contact associations") as caught:
+        client(config).deal_contacts([linked, unlinked])
+    assert message in str(caught.value)
+    assert f"from deal {linked}" in str(caught.value)  # where
+
+
+def test_an_empty_to_list_and_a_missing_errors_key_are_read_as_no_links(
+    state: HubSpotState, config: Config
+) -> None:
+    def shape(status: int, p: dict[str, Any]) -> tuple[int, Any]:
+        p["results"] = [{"from": {"id": "6000000"}, "to": []}]
+        del p["errors"]
+        return 200, p
+
+    state.add_deals(1)
+    state.rewrite_associations = shape
+    assert client(config).deal_contacts(["6000000"]) == {"6000000": []}
+
+
+def test_an_answer_it_does_not_understand_stops_the_sync_and_stores_no_links(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    state.rewrite_associations = edit_result("paging", {"next": {"after": "x"}})
+    with pytest.raises(Exception) as caught:
+        run(config)
+    text = chain(caught.value)
+    assert "HubSpot deal-contact associations" in text and "carries paging" in text
+    with conn.cursor() as cur:
+        cur.execute("SELECT count(*) FROM raw.hubspot_deal_contacts")
+        assert cur.fetchone() == (0,)  # nothing partial: the batch is stored whole or not at all
+        cur.execute("SELECT error FROM meta.sync_runs ORDER BY id DESC LIMIT 1")
+        assert cur.fetchone() == ("PipelineStepFailed",)
+    conn.commit()
+    state.rewrite_associations = None  # the next sync reads them
+    run(config, at_ms=LATER)
+    assert deal_links(conn) == FIRST_LINKS
+
+
+def test_a_contact_listed_twice_for_a_deal_is_one_link(state: HubSpotState, config: Config) -> None:
+    def twice(status: int, p: dict[str, Any]) -> tuple[int, Any]:
+        p["results"][0]["to"].append(p["results"][0]["to"][0])
+        return status, p
+
+    deal = min(d for d, _ in FIRST_LINKS)
+    state.rewrite_associations = twice
+    got = client(config).deal_contacts([deal])
+    assert got == {deal: [next(c for d, c in FIRST_LINKS if d == deal)]}
+
+
+def test_the_link_read_asks_for_the_deals_left_in_raw_after_the_last_check(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    run(config)
+    brought_back, deleted = sorted(source_ids(state, "deals"))[:2]
+    with conn.cursor() as cur:  # raw lacks one deal (the second read restores it) and still
+        cur.execute("DELETE FROM raw.hubspot_deals WHERE id = %s", (brought_back,))
+        cur.execute(  # holds one that HubSpot archived (reconciliation deletes it); neither
+            "DELETE FROM raw.hubspot_deal_contacts WHERE deal_id = ANY(%s)",  # has a link row
+            ([brought_back, deleted],),
+        )
+    conn.commit()
+    state.archive("deals", deleted)
+    asked = len(state.association_asks)
+    run(config, at_ms=LATER)
+    assert state.association_asks[asked:] == [[brought_back]]
+    assert (brought_back, next(c for d, c in FIRST_LINKS if d == brought_back)) in deal_links(conn)
+
+
+def test_link_rows_of_a_deal_raw_no_longer_holds_are_deleted_from_raw(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    run(config)
+    gone = min(source_ids(state, "deals"))
+    state.archive("deals", gone)
+    asked = len(state.association_asks)
+    run(config, at_ms=LATER)  # no deal changed: nothing is read, the orphan is still deleted
+    assert state.association_asks[asked:] == []
+    with conn.cursor() as cur:
+        cur.execute("SELECT deal_id FROM raw.hubspot_deal_contacts")
+        assert {r[0] for r in cur.fetchall()} == source_ids(state, "deals")
+    conn.commit()
+
+
+def test_a_rejected_link_answer_in_a_later_sync_keeps_the_old_rows_and_the_next_sync_fixes_them(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    run(config)
+    deal = min(source_ids(state, "deals"))
+    spare = max(source_ids(state, "contacts"))
+    state.set_now(SYNC_AT)
+    state.link(deal, spare)
+    state.rewrite_associations = edit_result("paging", {"next": {"after": "x"}})
+    with pytest.raises(Exception) as caught:
+        run(config, at_ms=LATER)
+    assert "carries paging" in chain(caught.value)
+    assert deal_links(conn) == FIRST_LINKS  # the old rows stay
+    with conn.cursor() as cur:
+        cur.execute("SELECT object, ok, error FROM meta.sync_runs ORDER BY id DESC LIMIT 2")
+        assert sorted(cur.fetchall()) == [
+            ("contacts", False, "PipelineStepFailed"), ("deals", False, "PipelineStepFailed"),
+        ]  # fmt: skip
+    conn.commit()
+    state.rewrite_associations = None
+    run(config, at_ms=LATER2)
+    assert deal_links(conn) == FIRST_LINKS | {(deal, spare)}
