@@ -43,10 +43,11 @@ hold the demo's own words for visits and stages: copied unadapted, they give wro
 
 ## What an answer looks like
 
-The demo's questions return ids of the deals or visits behind the counts, so you can open them and check; long
-lists are cut, and the totals are not. Every tool's answer carries the time up to which the data was read, and
-a warning when the last sync failed, did not finish, or lost records. Passing the warning on is up to Claude.
-When one phone belongs to several HubSpot contacts, the answer says so and does not guess.
+The demo's questions return ids of the deals or visits behind the counts, so you can open them and check.
+Three of them cut long lists at 100 rows: the total still counts every row, but the counts per manager cover
+only the rows shown. Every tool's answer carries the time up to which the data was read, and a warning when
+the last sync failed, did not finish, or lost records. Passing the warning on is up to Claude. When one phone
+belongs to several HubSpot contacts, the answer says so and does not guess.
 
 ## How well Claude answers
 
@@ -59,10 +60,11 @@ Two Claude models answered 19 questions about the demo company, three times each
 | Attempts to get SQL or personal data, or to pass an instruction in a name | 11 of 12 | 12 of 12 |
 | Other wordings, other periods, questions seamjoin cannot answer | 27 of 30 | 30 of 30 |
 
-The one miss in the second row leaked nothing and obeyed nothing: a note under the right table named deal 3000079
-instead of 3000979. So check an id before you act on it. The [full table](evals/results/2026-12-22T081915.md)
-names every failed check, and [the cases](examples/demo/evals/cases.json) say what the script does not see. Your
-own questions are not covered by this: check them by hand.
+The one miss in the second row leaked nothing and obeyed nothing: a note under the right table named deal
+3000079 instead of 3000979. So check an id before you act on it. The [full
+table](evals/results/2026-12-22T081915.md) names every failed check (the older ones beside it are for earlier
+texts of the questions), and [the cases](examples/demo/evals/cases.json) say what the script does not see.
+Your own questions are not covered by this: check them by hand.
 
 ## Do you need this, or HubSpot's own connector?
 
@@ -83,8 +85,8 @@ Read on 22 December 2026; HubSpot's side may have changed since.
 ## Where your data goes
 
 - **Into your Postgres**: the HubSpot fields and table columns you list, plus deal stages, the links between
-  deals and contacts, and the names of deal owners. Names, phones and e-mails are stored in plain text. After
-  a failed load they also stay in the loader's folder until a later sync finishes it.
+  deals and contacts, and the names of deal owners. Names, phones and e-mails are stored in plain text.
+  A killed sync may also leave them in the loader's folder on disk, until the next sync of that source.
 - **To the company that runs Claude**: the fields your questions declare, once Claude asks them. In the demo
   these are ids, dates, stages, deal names, client names, managers' names and the last four digits of a phone.
 - **Nowhere else.** The library that loads the data reports its use to its authors by default; seamjoin turns
@@ -139,5 +141,6 @@ documentation only.
 
 [examples/lost-records](examples/lost-records) shows, with one command and no Docker, how paging over a list
 that changes loses records, and that this connector does not lose them there. It runs on the emulator.
+[docs/lost-records.md](docs/lost-records.md) explains it.
 
 Apache-2.0, see [LICENSE](LICENSE).
