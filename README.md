@@ -90,8 +90,9 @@ Read on 22 December 2026; HubSpot's side may have changed since.
 ## Where your data goes
 
 - **Into your Postgres**: the HubSpot fields and table columns you list, plus deal stages, the links between
-  deals and contacts, and the names of all active HubSpot owners, with or without deals. Names, phones and e-mails are stored in plain text.
-  A killed sync may also leave them in the loader's folder on disk, until the next sync of that source.
+  deals and contacts, and the names of all active HubSpot owners, with or without deals. Names, phones and
+  e-mails are stored in plain text. A killed sync may also leave them in the loader's folder on disk, until
+  the next sync of that source.
 - **To the company that runs Claude**: the fields your questions declare, once Claude asks them. In the demo
   these are ids, dates, stages, deal names, client names, managers' names and the last four digits of a phone.
 - **Nowhere else.** The library that loads the data reports its use to its authors by default; seamjoin turns

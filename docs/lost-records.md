@@ -1,102 +1,81 @@
-# 15 of 1,200 records never arrived, and nothing failed
+# My sync finished without errors. Three records were missing
 
-*Everything here ran on an emulator of HubSpot's search, not on live HubSpot. The emulator treats the `after` value of
-a search page as a position in the list; HubSpot's documentation does not say.*
+Before writing a sync of my own, I tried a ready one. I took [dlt](https://dlthub.com/docs), an open source loader, an
+emulator of a booking service, and 1,200 invented records. While it was reading, I changed 30 records, as people do on
+an ordinary working day.
 
-A sync reads 1,200 deals, page by page. While it reads, people keep working: 30 deals get a new name. The sync ends
-without an error. Then it runs again, to pick up what changed.
+The load finished without errors. The database held 1,197 records.
 
-After both runs, 15 deals are missing. Nobody had touched those 15. Until someone edits them, no later run will ask
-for them: as far as the sync knows, they are old news.
+I ran it again. Still 1,197. Those three records would not arrive until somebody happened to edit them. And nothing said
+so: no error, and 1,197 looks like a perfectly normal number.
 
-```
-dlt rest_api, `after` paging:
-  after run 1: 1185 of 1200 arrived, 1185 up to date
-  after run 2: 1185 of 1200 arrived, 1185 up to date
-  never arrived: 15 deals (0 of them renamed)
-```
+## Where they went
 
-## How a record gets lost
-
-That paging by position skips records when the list changes is well known. What makes it worse here is the bookmark an
-incremental sync keeps: it turns a skipped record into a lost one.
-
-The setup is a common one. Ask for records sorted by last change, oldest first. Take pages of 200 by position: 0, 200,
-400 and so on. Remember the newest change time you saw, and start there next time.
-
-After page 3 the sync has read 600 deals. Now 30 deals are renamed, spread evenly over the list, so 15 of them are
-among the 600 already read. Each renamed deal gets a new change time and moves to the end.
+I had set up the reading in a common way: pages by position (`offset`), the records changed longest ago first. Picture
+eight records and pages of four:
 
 ```
-                                          position 600: page 4 starts here
-                                          v
-before:  [ 600 deals, all read           ][ 15 deals ][ the rest             ]
-after:   [ 585 of them     ][ 15 deals   ][ the rest             ][ renamed  ]
+first page:          [A B C D] E F G H      A B C D are read
+someone changes B:    A C D E [F G H B]     B is now the newest and moves to the end
+second page:         offset=4, so it starts at F
 ```
 
-Fifteen places opened up at the front, so everything behind moved up by fifteen. Page 4 still starts at position 600.
-The 15 deals that slid across that line are on no page the sync reads.
+E is never read. It stood fifth, and when B left for the end, it moved up to fourth place, onto a page already turned.
 
-The second half of the trap is the bookmark. The sync has seen the renamed deals, with the newest times of all. Next
-time it asks for changes after that moment. The lost 15 are older, so they are not in the answer.
+That is only half of it. The sync remembers the newest change time it has seen, to ask only for newer records next time.
+It has seen B, changed a moment ago. E was changed earlier, so to the sync it is old news. A skipped record has become a
+lost one.
 
-Nothing warns you: no failed request, no error, and a count that looks about right.
+The record that goes missing here is not the one that was changed. It is another one, which nobody touched.
 
-## What helps
+## What I did
 
-**Page by key, not by position.** Take the change time of the last record on the page and ask for records from that
-time on, always from the start of the result. A deal that moves away shifts nothing, because the next question does
-not depend on how many came before. [seamjoin](../README.md), the tool this example comes from, copies HubSpot and a
-client's own database into one Postgres, and its HubSpot connector pages this way. Two details matter:
+**I stopped counting places.** Instead of "give me the records from the fifth on", the sync says "give me the records
+from D's change time on", D being the last one it read. It no longer matters who moved where: E comes right after D. On
+the same data, all 1,200 arrived.
 
-- Fix an upper limit before the first page, and leave anything changed later to the next run. In the example this
-  means that after run 1 seamjoin holds *fewer* current deals than the other reader, 1,170 against 1,185. After run 2
-  it holds all 1,200.
-- Many records can share one change time, after a bulk edit for instance. If a whole page has the same time, go on by
-  record id inside it.
+This has a trap of its own: after a bulk edit, many records share one change time. So the boundary is included, repeats
+are dropped by record id, and if a whole page has the same time, the sync reads through that group by id.
 
-**Or change the settings you have.** The reader that lost records here is [dlt](https://dlthub.com/docs), a good open
-source loader, version 1.33.0, with the generic REST source as I configured it. Some settings avoid the loss:
+**I added a comparison.** After each read, the sync takes the list of all ids with their change times from the source
+and compares it with its copy. What is missing or outdated, it reads once more. If that does not help, the sync reports
+the record as lost. This is not free: the whole list has to be read every time, and I have not measured it on large
+tables. But the first change closes one way to lose records, and the comparison can catch other ones too, as long as an
+edit moves the change time and the source's list is complete.
 
-| Change | Never arrived | Arrived, but still old after run 2 |
-| --- | --- | --- |
-| none: oldest change first | 15 | 0 |
-| newest change first | 0 | 0 |
-| no sorting (the emulator then sorts by id) | 0 | 15 |
-| read the last 30 days again on each run (`lag`) | 0 | 0 |
-| read the last hour again on each run (`lag`) | 15 | 0 |
+## Check your own
 
-None of them is free. Newest first survives renames, but not deletions: when 30 deals already read were deleted
-instead, 30 others never arrived. Reading a window again works only if the window reaches back to the oldest lost
-record. Here the lost deals were about 25 days old, so 30 days was enough; on a first load it can mean all of history.
-dlt documents [`lag`](https://dlthub.com/docs/general-usage/incremental/lag) and warns that its
-[`row_order`](https://dlthub.com/docs/general-usage/incremental/cursor) setting needs a source that returns rows in
-order; on the pages I read I found no word about pages that shift.
+1. Take all record ids with their last change times from the source, in one export or query. If you have to read them in
+   pages, ask each time for ids after the last one you saw, not by position.
+2. Take the same from your copy.
+3. Find the ids your copy lacks, and those whose time in the copy is older. Some of them may simply be waiting for the
+   next sync.
+4. Run one more sync and compare those records again. Every difference that is still there needs an explanation.
 
-**Whatever you do, compare.** Now and then, fetch the list of all ids with their change times from the source and
-compare it with your copy. It finds records that are missing or carry another change time, whatever the cause, as long
-as that list itself is complete. seamjoin does it on every sync, and says in its answers when records are missing.
+If something is left, look at how your sync turns pages. `offset`, `skip` or a page number, together with sorting by
+change time, is the first thing to check.
 
-## What this does not show
+## What I do not know
 
-- Whether live HubSpot behaves like this. Its [search
-  documentation](https://developers.hubspot.com/docs/api-reference/latest/crm/search-the-crm) asks for an integer in
-  `after`, which suggests a position, but I did not find it stated, and did not test it. The emulator treats it as
-  one.
-- How often it happens. The number 15 comes from my setup: 30 renames at one moment, half of them on pages already
-  read. With no changes during the read, nothing is lost.
-- What a slow search index does. HubSpot says that changes reach the search with a delay. A record that shows up late
-  can be missed by paging by key too; the comparison above is what catches it.
-- Anything about dlt's ready-made HubSpot source. The example uses the generic REST source.
+- Everything here is invented data on emulators, not a client's case. The HubSpot emulator below treats the search cursor
+  `after` as a position in the list. I have not checked that live HubSpot does the same.
+- How many records you lose depends on how many change during the read. If nothing changes, nothing is lost this way.
+- This is not a fault in dlt: it did what I configured. Other settings avoid the loss, and each has its price.
 
-## Run it
+## Run it yourself
 
-You need [uv](https://docs.astral.sh/uv/). In a clone of this repository:
+The code of that first experiment was throwaway and is not in this repository. A similar one is, on an emulator of
+HubSpot's search: 30 deals are renamed between two pages, and 15 of 1,200 never arrive. seamjoin's reader has all 1,200
+after its second run, before any comparison. You need only [uv](https://docs.astral.sh/uv/), no Docker and no keys. In a
+clone of this repository:
 
 ```sh
 uv run python examples/lost-records/lost_records.py
 ```
 
-It prints the result above and seamjoin's. The code is in [examples/lost-records](../examples/lost-records); the rows
-of the table need the small edits its README names, and the run with deletions is not in the repository. If you know a
-case where this goes differently, open an issue.
+My settings are in [dlt_standard.py](../examples/lost-records/dlt_standard.py); the version of dlt and the settings that
+help are in [the example's README](../examples/lost-records/README.md).
+
+Both changes are at work in [seamjoin](../README.md), an early open source tool. It copies HubSpot and your own Postgres
+database into one place, so that Claude can answer the questions you define about both. If you know a case where this
+goes differently, open an issue.
