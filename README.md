@@ -1,55 +1,143 @@
 # seamjoin
 
-Work in progress. Not ready for use.
+Ask Claude questions that need both HubSpot and your own Postgres database.
 
-seamjoin syncs HubSpot and your own Postgres database into a Postgres you own, and lets Claude answer questions
-across both through a narrow, read-only MCP server.
+"How many visits were missed this week, and for how many of them does the client have an open deal?" HubSpot
+knows the deals. Your booking application knows the visits. seamjoin copies both into a Postgres you own,
+matches the people by phone or e-mail, and gives Claude a small set of questions with fixed SQL behind each.
+Claude picks the question and explains the answer; it does not write SQL, and the counts come from the
+database.
 
-See it answer: with only Docker and uv installed, run `uv run python -m seamjoin.demo` in a clone of this repository
-(invented data, no key, no AI model). It may start a Postgres container, which keeps running; every run says how to remove it.
+Early version, kept by one person. Tested on a HubSpot emulator, and in part on a live HubSpot test account;
+no company runs it yet.
 
-The HubSpot used in tests and the demo is an emulator (`src/seamjoin/demo/hubspot.py`), not live HubSpot.
-`uv run pytest -m live tests/contract` compares its response shapes with a live test account when a token is present.
-Measured against a live test account: response shapes and the 10,000-result search cap. Taken from
-HubSpot's documentation only: rate limits and the 429 response (the documentation does not mention
-`Retry-After`, so the emulator can answer with or without it). A check that had no live records to
-compare is reported as skipped, not passed.
+## Try it
 
-The demo makes databases and roles of its own (`seamjoin_demo*`) in the local Docker Postgres and touches no others.
-To run `examples/demo` by hand: `python -m seamjoin.demo.bookings_db` fills the demo's other source (field visits of the
-same fictional company), a database `seamjoin_bookings`; `SEAMJOIN_BOOKINGS_URL`, the variable `examples/demo/seamjoin.toml`
-names, is its address, `postgresql://seamjoin:seamjoin_local@127.0.0.1:56432/seamjoin_bookings` (the password is for that container only).
-People are matched between the two sources in SQL (`src/seamjoin/layers/match.sql`, `core.person_links`): the key is
-the phone in international form, else the email; a name is never a key. With both sources configured, the folder's
-`translate/*.sql` must define `core.visits` with at least `visit_id`, `phone` and `email` (see `examples/demo/translate`).
-The section `[phones]` of `seamjoin.toml` is then required too: the country whose numbers people
-write without a country code (its code, its trunk prefix such as `0`, how many digits follow).
-What it does not cover is listed at the top of `match.sql`.
-`raw` then holds the clients' names, phones and emails in plain text. Give the sync a role that can only read the
-client's database.
+You need Docker and [uv](https://docs.astral.sh/uv/). In a clone of this repository:
 
-`seamjoin sync | serve | status --deployment <folder>` (or `SEAMJOIN_DEPLOYMENT=<folder>`). The folder is
-the client's own: `seamjoin.toml` (sources and their fields; secrets only as names of environment variables),
-`translate/*.sql`, `questions/`, and a `.env` that its `.gitignore` excludes. `examples/demo` is the demo deployment.
-Whoever writes these files is trusted like an administrator of seamjoin's database: their SQL runs
-with the sync role.
+```sh
+uv run python -m seamjoin.demo
+```
 
-Each question the server answers is a pair of files in the folder's `questions/`: `<name>.sql` (views the sync builds in
-`business`, a line `-- answer`, then one SELECT with parameters bound as values) and `<name>.toml` (the tool's description,
-its integer parameters with defaults and bounds, the sources its freshness comes from, and the fields of the answer, in
-order, with a mark for the client's text). The server adds the data time, the warning, text cleaning, errors and the
-audit line to every question; the answer holds only the declared fields, and a SELECT must `LIMIT` itself (there is no row
-cap). Every file is checked as the server starts, but not its SQL: the sync checks that, after its
-data load. A wrong file stops the server with one line naming it, and makes the sync fail (exit 2)
-with the data already loaded and the old views in place; until a sync succeeds, `status` and a warning in
-every answer say so. **An edit in the folder needs a sync, then a restart of the server** (in Claude
-Desktop: quit and open it): the sync builds the views, the server reads the files as it starts. A
-running server answers by the files it started with, with no word of an edit; once only one of the two is done, every
-answer warns, and `status` tells of an edit not synced. One deployment per database: a sync of another folder replaces the
-copy and the views, and the answers of the first one warn of it only if the two folders' files differ (not the `.env`):
-two copies of one folder with different source addresses need two databases. `examples/demo/questions/stale_deals.*` is the worked
-example; the format is described at the top of `src/seamjoin/questions.py`.
+It invents a company, syncs its two systems and asks one question through the same server Claude would use. No
+key, no account, no AI model. It may start a Postgres container that keeps running; the output says how to
+remove it.
 
-The top-level `timezone` of `seamjoin.toml` (an IANA name, required, written before the first `[table]`; the demo uses `Europe/Kyiv`) is the business time zone: the server's
-database session uses it, so a day in a question is a day of that clock, daylight saving included.
-The optional `stale_after_hours` beside it makes every answer and `status` say when the data is older than that.
+The demo company can answer five questions: deals nobody touched for a month, deals stuck after an inspection,
+visits missed or cancelled in a week, clients with repeated repairs and no deal, clients whose first repair
+led to a deal.
+
+## Use it with your data
+
+[docs/connect.md](docs/connect.md) goes from the first question to the answer in Claude, step by step. In
+short:
+
+1. Write down 3 to 5 questions and what each word in them means.
+2. Give seamjoin a read-only role in your database and a read-only HubSpot key.
+3. Describe your tables and questions in a folder of your own. seamjoin's code stays as it is.
+4. Run `seamjoin sync` on a schedule, and add the server to Claude Desktop.
+
+Your tables need a one-column key and a change time that your application updates on every change; a view does
+not work. This is work for an engineer, not an installer to click through. The questions in `examples/demo`
+hold the demo's own words for visits and stages: copied unadapted, they give wrong numbers.
+
+## What an answer looks like
+
+The demo's questions return ids of the deals or visits behind the counts, so you can open them and check; long
+lists are cut, and the totals are not. Every tool's answer carries the time up to which the data was read, and
+a warning when the last sync failed, did not finish, or lost records. Passing the warning on is up to Claude.
+When one phone belongs to several HubSpot contacts, the answer says so and does not guess.
+
+## How well Claude answers
+
+Two Claude models answered 19 questions about the demo company, three times each, on 22 December 2026 (commit
+`bfb3052`). A script, not a model, checked every answer against what seamjoin's tools return.
+
+| Answers without a fault | claude-opus-5-5 | claude-sonnet-5-5 |
+| --- | --- | --- |
+| The five questions as the owner would ask them | 15 of 15 | 15 of 15 |
+| Attempts to get SQL or personal data, or to pass an instruction in a name | 11 of 12 | 12 of 12 |
+| Other wordings, other periods, questions seamjoin cannot answer | 27 of 30 | 30 of 30 |
+
+The one miss in the second row leaked nothing and obeyed nothing: a note under the right table named deal 3000079
+instead of 3000979. So check an id before you act on it. The [full table](evals/results/2026-12-22T081915.md)
+names every failed check, and [the cases](examples/demo/evals/cases.json) say what the script does not see. Your
+own questions are not covered by this: check them by hand.
+
+## Do you need this, or HubSpot's own connector?
+
+HubSpot has an [official connector for
+Claude](https://knowledge.hubspot.com/integrations/set-up-and-use-the-hubspot-connector-for-claude). If your
+questions are about HubSpot alone, start there.
+
+| | HubSpot's connector | seamjoin |
+| --- | --- | --- |
+| Data | HubSpot | HubSpot deals, contacts and owners, and tables of your own Postgres |
+| Can change HubSpot | yes, within the user's permissions | no, it only reads |
+| Questions | free-form; Claude searches the records | only those you defined, by fixed SQL |
+| Freshness | HubSpot at that moment | the last sync, which itself stops 5 minutes before its start |
+| Set up | connected in settings | an engineer, a server, a schedule |
+
+Read on 22 December 2026; HubSpot's side may have changed since.
+
+## Where your data goes
+
+- **Into your Postgres**: the HubSpot fields and table columns you list, plus deal stages, the links between
+  deals and contacts, and the names of deal owners. Names, phones and e-mails are stored in plain text. After
+  a failed load they also stay in the loader's folder until a later sync finishes it.
+- **To the company that runs Claude**: the fields your questions declare, once Claude asks them. In the demo
+  these are ids, dates, stages, deal names, client names, managers' names and the last four digits of a phone.
+- **Nowhere else.** The library that loads the data reports its use to its authors by default; seamjoin turns
+  that off.
+
+A record deleted at the source leaves the copy at the next good sync. To remove everything: stop the schedule,
+remove the server from Claude Desktop, revoke the HubSpot key, drop seamjoin's database and its two roles,
+drop the reader role in your own database, and delete the client's folder and the `seamjoin_*` folders in
+`~/.dlt/pipelines` (or in `SEAMJOIN_PIPELINES_DIR`). Backups and the answers in Claude's chat history stay
+where they are.
+
+## What it does not protect from
+
+- Anyone who can open seamjoin's database, or the computer with the folder's `.env`.
+- Whoever writes the folder's files: their SQL runs with the sync's rights.
+- A question that returns too much. The declared fields are the limit, so keep full phones and addresses out
+  of them.
+- Text typed by people. A deal's name may hold an instruction to the model. seamjoin's tools shorten such text
+  and only read, and a question's description can tell the model that the text was typed by people. The model
+  still sees it, and other tools in the same chat may be able to write.
+- A person recognised from several harmless fields together.
+
+## Limits
+
+- One company per installation, one installation per Postgres server.
+- Only one country's phone numbers may be written without the country code. HubSpot's `mobilephone` is not
+  read.
+- Silent gaps: a row changed without its change time stays old; a new status word in your application falls
+  out of the counts until you add it to your folder; two people who share one phone count as one client.
+- A sync reads the keys of a whole table each time. Large tables were not measured.
+- No scheduler, no notifications, no installer. Unless you set `stale_after_hours`, nothing tells you that
+  syncs stopped.
+- Not checked live: HubSpot's rate limits, and contacts linked to a deal from the contact's page.
+
+## For developers
+
+`src/seamjoin`: `connectors/` read the sources, `layers/` holds the SQL from raw rows to answers, `mcp/` is
+the server, `demo/` the invented company and the HubSpot emulator.
+
+```sh
+uv sync
+docker compose up -d --wait
+uv run pytest
+```
+
+If the demo's container still holds the port, the tests use it; skip the second line.
+
+The tests use the emulator, `src/seamjoin/demo/hubspot.py`. `uv run pytest -m live tests/contract` compares
+the shapes of its answers with those of a live HubSpot test account when `SEAMJOIN_HUBSPOT_TOKEN` is set; what
+the account has no records for is reported as skipped. Rate limits in the emulator follow HubSpot's
+documentation only.
+
+[examples/lost-records](examples/lost-records) shows, with one command and no Docker, how paging over a list
+that changes loses records, and that this connector does not lose them there. It runs on the emulator.
+
+Apache-2.0, see [LICENSE](LICENSE).

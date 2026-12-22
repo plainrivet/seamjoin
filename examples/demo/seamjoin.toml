@@ -40,7 +40,7 @@ hubspot_owner_id = "text"
 createdate = "time"
 hs_lastmodifieddate = "time"
 
-# The bookings database of the demo company (build it: README). Only the columns the questions
+# The bookings database of the demo company (the demo makes it: seamjoin.demo). Only the columns the questions
 # and the matching of people need are read: `address` (a home address) and the creation time are
 # not. Personal data that is kept: client_name, and phone and email (the matching key). Raw holds
 # them in plain text; the MCP role cannot read raw or core.
