@@ -1,0 +1,33 @@
+# What a push must pass: format, types, licences, the tests with a real Postgres, and the demo as a stranger runs it.
+name: ci
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        run:
+          - uv run ruff check . && uv run ruff format --check . && uv run mypy && uv run python scripts/check_licenses.py
+          - docker compose up -d --wait && uv run pytest -rs
+          - uv run python -m seamjoin.demo
+          - uv run python examples/lost-records/lost_records.py
+    steps:
+      # Plain git: one action less to trust.
+      - env:
+          TOKEN: ${{ github.token }}
+          REPO: ${{ github.server_url }}/${{ github.repository }}
+          COMMIT: ${{ github.sha }}
+        run: |
+          auth=$(printf 'x-access-token:%s' "$TOKEN" | base64 -w0)
+          git init -q .
+          git -c http.extraheader="AUTHORIZATION: basic $auth" fetch -q --depth 1 "$REPO" "$COMMIT"
+          git reset -q --hard FETCH_HEAD
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - run: uv sync --locked
+      - run: ${{ matrix.run }}
