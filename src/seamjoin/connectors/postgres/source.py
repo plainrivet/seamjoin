@@ -22,6 +22,7 @@ Not covered: a primary key of more than one column; schemas other than the searc
 times psycopg2 cannot read (`infinity`, years past 9999); a source table renamed while a sync runs.
 """
 
+import math
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from datetime import datetime
@@ -75,6 +76,11 @@ SELECT a.attname, format_type(a.atttypid, NULL), a.attnotnull,
 FROM pg_attribute a
 WHERE a.attrelid = to_regclass(%s) AND a.attnum > 0 AND NOT a.attisdropped
 """
+
+
+def _finite(value: Any) -> Any:
+    """NaN and infinity become an empty value: JSON, which carries the rows, has no word for them."""
+    return None if isinstance(value, float) and not math.isfinite(value) else value
 
 
 class Source:
@@ -154,7 +160,9 @@ class Source:
                     ),
                     [*args, self.page],
                 )
-                batch = [dict(zip(t.read, row, strict=True)) for row in cur.fetchall()]
+                batch = [
+                    dict(zip(t.read, map(_finite, row), strict=True)) for row in cur.fetchall()
+                ]
                 if batch:
                     yield batch
                 if len(batch) < self.page:

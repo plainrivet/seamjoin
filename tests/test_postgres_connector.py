@@ -823,6 +823,20 @@ def test_names_dlt_would_rewrite_and_the_name_sync_are_refused(
         postgres.check(config)
 
 
+def test_a_number_json_cannot_hold_arrives_empty_and_stops_nothing(
+    conn: Any, src: Any, tmp_path: Path
+) -> None:
+    fill(src, 3)
+    with src.cursor() as cur:
+        cur.execute("ALTER TABLE visits ADD COLUMN hours double precision DEFAULT 1.5")
+        cur.execute("UPDATE visits SET hours = 'NaN' WHERE id = 1")
+        cur.execute("UPDATE visits SET hours = '-Infinity' WHERE id = 2")
+    columns = '["client_name", "status", "starts_at", "hours"]'
+    assert all(r.ok for r in run(deployment(tmp_path, visits_toml(columns), TRANSLATE)))
+    held = rows(conn, "SELECT id, hours FROM raw.postgres_visits ORDER BY id")
+    assert held == [(1, None), (2, None), (3, 1.5)]
+
+
 def test_the_state_holds_no_key_of_a_row(conn: Any, src: Any, config: Config) -> None:
     fill(src, 4)
     with src.cursor() as cur:  # the newest row: the cursor stands on it

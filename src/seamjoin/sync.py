@@ -4,11 +4,11 @@ then rebuild `core` and `business`. One sync at a time: a second one refuses.
 Run: seamjoin sync --deployment <folder>   (or python -m seamjoin.sync with SEAMJOIN_DEPLOYMENT)
 """
 
+import hashlib
 import os
 import shutil
 import sys
 import time
-from collections.abc import Callable
 from contextlib import closing, suppress
 from pathlib import Path
 from types import ModuleType
@@ -18,6 +18,7 @@ import dlt
 import psycopg2  # type: ignore[import-untyped]  # no stubs: not downloading types-psycopg2
 from dlt.common.pipeline import get_dlt_pipelines_dir
 from dlt.pipeline.exceptions import PipelineStepFailed
+from psycopg2.extensions import parse_dsn  # type: ignore[import-untyped]
 
 from seamjoin import layers
 from seamjoin.config import Config, ConfigError, SyncError, add_env_file, load
@@ -120,6 +121,15 @@ def _checked(config: Config) -> list[ModuleType]:
     return connectors
 
 
+def _work(config: Config) -> Path:
+    """Where dlt works: a folder of this database only. In a shared one a sync could load another
+    installation's rows into its own database, or delete the files of a sync that is running."""
+    db = parse_dsn(config.db_url)
+    place = f"{db.get('host')}:{db.get('port')}/{db.get('dbname')}"
+    base = Path(config.pipelines_dir or get_dlt_pipelines_dir())
+    return base / f"seamjoin_{hashlib.sha256(place.encode()).hexdigest()[:12]}"
+
+
 def _loader(name: str, config: Config) -> Any:
     """Runs dlt resources into `raw`, one dlt pipeline per connector.
 
@@ -129,7 +139,7 @@ def _loader(name: str, config: Config) -> Any:
     when a row had reached Postgres just before a kill, it is refused each time, for ever. Without
     the folder dlt takes the cursor of the last finished load from `raw`: the rows are read
     again and merged by key."""
-    folder = Path(config.pipelines_dir or get_dlt_pipelines_dir()) / f"seamjoin_{name}"
+    folder = _work(config) / f"seamjoin_{name}"
 
     def forget() -> None:
         if folder.exists():
@@ -143,7 +153,7 @@ def _loader(name: str, config: Config) -> Any:
             dataset_name="raw",
         )
         try:
-            _dlt(pipeline.run, resources)
+            _load(pipeline, resources)
         finally:
             forget()
 
@@ -151,10 +161,10 @@ def _loader(name: str, config: Config) -> Any:
     return load
 
 
-def _dlt(call: Callable[..., Any], *args: Any) -> None:
-    """Runs a step of dlt; its errors come out without a row's value, and Ctrl-C as Ctrl-C."""
+def _load(pipeline: Any, *resources: Any) -> None:
+    """Runs dlt; its errors come out without a row's value, and Ctrl-C as Ctrl-C."""
     try:
-        call(*args)
+        pipeline.run(*resources)
     except PipelineStepFailed as e:
         inner: BaseException | None = e
         while inner:  # dlt wraps Ctrl-C too: taken for a failure, the sync would go on

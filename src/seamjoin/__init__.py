@@ -14,3 +14,8 @@ os.environ["RUNTIME__LOG_LEVEL"] = "CRITICAL"
 # dlt takes the first Ctrl-C during a load for itself and goes on. A stopped sync has to stop: the
 # next one reads again what this one did not finish (sync._loader).
 os.environ["RUNTIME__INTERCEPT_SIGNALS"] = "false"
+
+# dlt's usual JSON library, orjson, has four published defects (one critical, two high) and no
+# fixed release as of 22 December 2026: PYSEC-2026-4403 to 4406. With this dlt uses simplejson;
+# orjson is installed with dlt but never imported.
+os.environ["DLT_USE_JSON"] = "simplejson"

@@ -366,7 +366,7 @@ def test_a_package_left_by_a_crash_does_not_stand_in_for_new_changes(
         pipeline_name="seamjoin_hubspot",
         destination=dlt.destinations.postgres(credentials=DB_URL),
         dataset_name="raw",
-        pipelines_dir=config.pipelines_dir,
+        pipelines_dir=str(sync._work(config)),
     )
     pipeline.extract(resources(client(config), SYNC_MS - 300_000))
     pipeline.normalize()
@@ -694,6 +694,13 @@ def test_a_sync_sends_nothing_to_dlt_telemetry(
     telemetry.stop_telemetry()  # waits for telemetry still queued
     assert "127.0.0.1" in hosts  # the spy saw the sync's own requests
     assert TELEMETRY_HOST not in hosts
+
+
+def test_a_sync_never_loads_the_json_library_with_known_defects(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    assert_in_step(conn, state, run(config))
+    assert "simplejson" in sys.modules and "orjson" not in sys.modules
 
 
 def test_the_command_reads_the_folder_and_its_env_file(

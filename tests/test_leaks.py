@@ -199,7 +199,7 @@ def test_no_canary_leaves_through_logs_errors_audit_or_answers(
         pipeline_name="seamjoin_hubspot",
         destination=dlt.destinations.postgres(credentials=config.db_url),
         dataset_name="raw",
-        pipelines_dir=config.pipelines_dir,
+        pipelines_dir=str(sync._work(config)),
     )
     upper = int((NOW + timedelta(minutes=5)).timestamp() * 1000) - sync.SEARCH_LAG_MS
     left.extract(resources(HubSpot(config, search_interval_s=0), upper))  # every contact
@@ -370,11 +370,22 @@ def test_a_failed_sync_leaves_no_row_on_disk_and_the_next_removes_what_a_killed_
             sync_at(config)
     assert [e for e in emails if e in "".join(seen)]  # the read had begun to write
     assert not written(tmp)
-    left = Path(str(config.pipelines_dir)) / "seamjoin_hubspot/load/normalized"
+    left = sync._work(config) / "seamjoin_hubspot/load/normalized"
     left.mkdir(parents=True)
     (left / "half").write_text(emails[0])
     sync_at(config, hours=1)
     assert not written(tmp)
+
+
+def test_two_databases_on_one_machine_never_share_a_working_folder(
+    ready: tuple[Config, Path, HubSpotState],
+) -> None:
+    config, *_ = ready
+    other = replace(config, db_url=config.db_url.rsplit("/", 1)[0] + "/another_client")
+    assert sync._work(config) != sync._work(other)
+    assert sync._work(config) == sync._work(
+        replace(config, db_url=config.db_url + "?sslmode=prefer")
+    )
 
 
 @pytest.mark.parametrize("refused_load", [False, True], ids=["", "with_a_refused_load"])
@@ -445,7 +456,7 @@ def test_no_booking_canary_leaves_through_logs_errors_audit_or_answers(
             pipeline_name="seamjoin_postgres",
             destination=dlt.destinations.postgres(credentials=config.db_url),
             dataset_name="raw",
-            pipelines_dir=config.pipelines_dir,
+            pipelines_dir=str(sync._work(config)),
         )
         bookings_source, tables = settings(config)
         source = Source(bookings_source)
@@ -610,7 +621,7 @@ def test_a_failure_before_the_load_names_its_type_only() -> None:
             raise PipelineStepFailed(self, "normalize", "1", ValueError(VISIT_EMAIL))  # type: ignore[arg-type]
 
     with pytest.raises(sync.SyncFailed) as caught:
-        sync._dlt(Pipeline().run)
+        sync._load(Pipeline())
     assert VISIT_EMAIL not in chain(caught.value)
     assert "normalize into raw failed: " in str(caught.value)
 

@@ -35,8 +35,8 @@ Each table seamjoin reads needs:
 - a change time: `timestamptz NOT NULL`. The client's application must set it on every change of the row, or seamjoin
   does not see the change;
 - readable column types only: `text`, `varchar`, `char`, `uuid`, `smallint`, `integer`, `bigint`, `boolean`, `date`,
-  `timestamptz`, `double precision`, `real`. Not `numeric`, `json`, enums, arrays or `timestamp`. Do not list a column
-  of another type;
+  `timestamptz`, `double precision`, `real` (NaN and infinity arrive empty). Not `numeric`, `json`, enums, arrays or
+  `timestamp`. Do not list a column of another type;
 - table and column names of lowercase letters and digits joined by single underscores.
 
 The client's database administrator creates a role that can only read:
@@ -102,9 +102,7 @@ schemas are created where you connect. Use a superuser; fewer rights were not tr
 > Running this command again, for another database or another client on the same server, **changes the passwords of
 > the existing installation** and breaks it.
 
-Also one deployment per database: a sync of a second folder into it replaces the views of the first. Two installations
-on one machine also need different `SEAMJOIN_PIPELINES_DIR` values (the loader's working folder, default
-`~/.dlt/pipelines`).
+Also one deployment per database: a sync of a second folder into it replaces the views of the first.
 
 ## 5. Write the client's folder
 

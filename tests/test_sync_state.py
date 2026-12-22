@@ -137,10 +137,10 @@ def assert_good(
 # After which call of what a sync is stopped; has raw changed by then; is the source's part over.
 STEPS: dict[str, tuple[Any, str, int, bool, bool]] = {
     "the start is marked": (sync, "_mark", 1, False, False),
-    "the changes are loaded": (sync, "_dlt", 1, True, False),
+    "the changes are loaded": (sync, "_load", 1, True, False),
     "the copy is checked": (hubspot, "reconcile", 1, True, False),
     "the deals to link are listed": (hubspot, "deals_to_link", 1, True, False),
-    "the links are loaded": (sync, "_dlt", 2, True, False),
+    "the links are loaded": (sync, "_load", 2, True, False),
     "the old links are dropped": (hubspot, "drop_orphan_links", 1, True, False),
     "the source's result is written": (sync, "record", 1, True, True),
     "the views are built": (layers, "build", 1, True, True),

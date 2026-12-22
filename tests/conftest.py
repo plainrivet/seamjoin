@@ -9,6 +9,8 @@ from psycopg2 import sql
 from quiet_report import pytest_runtest_makereport  # noqa: F401 - the hook, for live and eval
 from testdb import DB, MAINTENANCE_URL, MCP, SYNC
 
+import seamjoin  # noqa: F401 - before any test imports dlt, as in every command: it sets dlt up
+
 # Names testdb gives: seamjoin_t_<pid>_<hex>, seamjoin_sync_t_<pid>_<hex>, seamjoin_mcp_t_<pid>_<hex>
 LEFTOVER = re.compile(r"seamjoin_(?:sync_|mcp_)?t_(\d+)_[0-9a-f]+")
 
