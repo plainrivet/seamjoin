@@ -1,6 +1,6 @@
 [project]
 name = "seamjoin"
-version = "0.0.1"
+version = "0.1.0"
 description = "Sync HubSpot and your own Postgres into a database you own, and let Claude read it through a narrow, read-only MCP server."
 readme = "README.md"
 requires-python = ">=3.13"

@@ -1,4 +1,5 @@
-# What a push must pass: format, types, licences, the tests with a real Postgres, and the demo as a stranger runs it.
+# What a push must pass: format, types, licences, the tests with a real Postgres, the demo as a stranger runs it, and
+# the lost-records example.
 name: ci
 on:
   push:
