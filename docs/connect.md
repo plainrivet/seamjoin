@@ -33,11 +33,12 @@ Each table seamjoin reads needs:
 - a key: one `NOT NULL` column that is the primary key or has a unique index; text, uuid or an integer. Do not use
   personal data as the key. A view does not work: it has no key;
 - a change time: `timestamptz NOT NULL`. The client's application must set it on every change of the row, or seamjoin
-  does not see the change;
+  does not see the change. A time more than 5 minutes ahead of seamjoin's clock (local time written as UTC, a fast
+  clock) makes the row wait until then; `status` and the answers count it as lost;
 - readable column types only: `text`, `varchar`, `char`, `uuid`, `smallint`, `integer`, `bigint`, `boolean`, `date`,
   `timestamptz`, `double precision`, `real` (NaN and infinity arrive empty). Not `numeric`, `json`, enums, arrays or
   `timestamp`. Do not list a column of another type;
-- table and column names of lowercase letters and digits joined by single underscores.
+- table and column names of lowercase letters and digits joined by single underscores, starting with a letter, at most 54 characters.
 
 The client's database administrator creates a role that can only read:
 
@@ -50,6 +51,10 @@ ALTER ROLE shop_reader SET search_path = workshop;
 
 The last line matters. `seamjoin.toml` has no place for a schema: the table is looked up in the role's `search_path`.
 Without it a table outside `public` is `not found in the source`.
+
+If a table has row-level security, the sync stops and names the table: a policy would hide rows, and hidden rows look
+deleted. Give the role the whole table with `ALTER ROLE shop_reader BYPASSRLS;` (a superuser runs it), or leave the
+table out.
 
 Every sync reads all keys of each table in one query with a 120 s limit. Large tables were not measured. A replica
 spares the main database, but only one that is never more than 5 minutes behind: seamjoin trusts its own clock, so with
@@ -81,6 +86,9 @@ The copy needs its own empty database, not the client's. With Docker:
 ```sh
 SEAMJOIN_PG_PASSWORD='<admin-password>' SEAMJOIN_PG_PORT=<db-port> docker compose up -d --wait
 ```
+
+If you ran the demo, its container may still hold port 56432: remove it with the command the demo printed, or take
+another port. A Postgres of this folder that was started before keeps its first password.
 
 The database is `seamjoin`, the user `seamjoin`, on 127.0.0.1 only (default port 56432). After a restart of the
 machine run `docker compose start`. On your own server, run `CREATE DATABASE seamjoin;` instead.
@@ -121,6 +129,9 @@ SEAMJOIN_HUBSPOT_TOKEN=<hubspot-key>
 SHOP_DB_URL=postgresql://shop_reader:<reader-password>@<client-host>:<client-port>/<client-database>
 ```
 
+If a database is on another computer, end its URL with `?sslmode=require`, or `verify-full` with its certificate: without
+it the connection may be left unencrypted, with no warning.
+
 `seamjoin.toml`:
 
 ```toml
@@ -146,8 +157,8 @@ changed = "changed_at"
 columns = ["client_name", "phone", "email", "starts_at", "kind", "state"]
 ```
 
-All listed HubSpot fields are required. You may add fields (`"text"` or `"time"`); a field HubSpot does not have stops
-the sync. List only the columns you need: they are stored in plain text.
+All listed HubSpot fields are required. You may add fields (`"text"` or `"time"`). A field HubSpot does not have
+stops the sync, and so does a name the loader would change: one that starts with a digit or ends with `_`, say. List only the columns you need: they are stored in plain text.
 
 Phones: one country only. A number is read as `+<code>...`, `00<code>...`, the national form, or the code without `+`.
 A number of another country written without `+` or `00` will not match, or will be read as a local one. A number with
@@ -168,8 +179,8 @@ FROM raw.postgres_jobs;
 ```
 
 The contract of `core.visits`: one row per visit; `visit_id` (text, unique), `phone` (text) and `email` (text) are
-required. Every other column is yours. The demo's questions also expect `client_name`, `starts_at` (timestamptz),
-`type`, `status` and `last_changed_at`.
+required; where the table has none, write `NULL::text AS email`. Every other column is yours. The demo's questions also expect `client_name`, `starts_at` (timestamptz),
+`type` and `status`.
 
 A table `<name>` of the client is `raw.postgres_<name>`. Translate files may only create views in `core`, run in file
 name order, and may not use `BEGIN`, `COMMIT` or `ROLLBACK`.
@@ -182,7 +193,7 @@ name order, and may not use `BEGIN`, `COMMIT` or `ROLLBACK`.
 
 It prints one line per object, such as `hubspot deals: source 3, raw 3, deleted 0, lost 0, ok`.
 
-Exit codes of `sync`: 0 done, every check ok; 1 a check not ok, or a source or database failed (read the last line);
+Exit codes of `sync`: 0 done, every check ok; 1 a check not ok, a source or the database failed (read the last line), or any other failure (a traceback);
 2 a wrong setting or file, named in one line; 3 another sync is running; 130 stopped by Ctrl-C. A stopped or killed
 sync needs no repair: the next one reads again what is missing.
 
@@ -372,7 +383,8 @@ folder's `.env` with that line only, not a copy with the HubSpot key and the oth
     "args": ["serve", "--deployment", "<folder>"] } } }
 ```
 
-The server has one tool per question, and `describe`, which lists them with each source's data time.
+The server has one tool per question, and `describe`, which lists them with each source's data time. To check that
+Claude sees it, ask: "What can seamjoin answer?"
 
 ## 10. Schedule the sync
 
@@ -395,13 +407,13 @@ they were 5 minutes ago or more. When you test a change, wait 5 minutes, then sy
 
 ### Warnings in an answer
 
-Read the `warning` field. With several sources it is prefixed with the source's name.
+Read the `warning` field. With several sources, a warning about one of them begins with its name.
 
 | Text begins | Meaning | What to do |
 | --- | --- | --- |
 | `A sync has started and not finished` | a sync runs now or was stopped | wait; if it stays, run a sync |
 | `The last sync failed` | changes may be missing | run a sync by hand and read the last line |
-| `The last finished check found N` | N records are missing or old | sync again; if it stays, their keys are in `lost_ids` of `meta.sync_runs` |
+| `The last finished check found N` | N records are missing or old | sync again; if it stays, the first 20 of their keys are in `lost_ids` of `meta.sync_runs` |
 | `At the last finished check ... listed no` | the source returned nothing; deletions not applied | check the key or the database URL |
 | `The data is more than N hours old` | older than `stale_after_hours` | check that the schedule still runs |
 | `The last sync did not finish` | a setting or file is wrong, or the views could not be rebuilt | run a sync and read its last line |
@@ -409,7 +421,8 @@ Read the `warning` field. With several sources it is prefixed with the source's 
 
 Errors instead of an answer: `No sync has finished yet` (a source has no good sync), `its views are not built or are
 out of date` (run the sync), `is misconfigured` (fix the question's files), `The seamjoin database did not answer`
-(`QueryCanceled` in brackets: the question took over 5 seconds, make its SQL faster; else start Postgres).
+(`QueryCanceled` in brackets: the question took over 5 seconds, make its SQL faster; `OperationalError`: check that
+Postgres runs and the URL is right; any other name: the question's SQL failed on the data, fix it).
 
 ## 11. Check before you hand over
 
@@ -436,11 +449,22 @@ Ambiguous matches usually mean duplicate contacts: the owner merges them in HubS
 
 - The links between a deal and its contacts are read again only when the deal's own change time moves. Linking and
   unlinking from the deal's page in HubSpot does move it (checked on a live account). Linking from the contact's page,
-  through the API or by merging contacts was not checked: if it does not, the link stays old until the deal changes.
+  through the API, by merging contacts or by restoring a deleted one was not checked: if it does not, the link stays old until the deal changes.
+- seamjoin asks HubSpot for active owners only. A deal of a deactivated one may come without the manager's name; this was
+  not checked live.
 - The HubSpot emulator in the repository is a test tool for the tests and the demo. It cannot be loaded with your data.
 - The copy holds names, phones and e-mails in plain text. A killed sync may also leave them in the loader's working
   folder, until the next sync of that source. Removing a column or table from `seamjoin.toml` leaves what
   was already copied.
-- A changed key or column type stops the sync; the error line gives the recovery steps.
+- A text that begins with one of the private characters U+F026 to U+F02E may arrive changed: the loader uses them as
+  its own marks.
+- A changed key or column type stops the sync; the error line gives the recovery steps. So does a HubSpot field
+  declared `"time"` with a value that is not a date or a time: declare it `"text"`.
+- seamjoin trusts the clock of the computer it runs on. If that clock is fast, `data_as_of` is too late, and a row
+  changed just after a sync can stay old in the copy without a warning.
+- If HubSpot returns the contacts of one deal in more than one page, the HubSpot sync stops at that deal. This was not
+  met on the test account.
 - Answers go to Claude's provider: the fields your questions declare. The MCP role keeps Claude to `business`; it does
   not protect against someone with access to the database itself.
+
+Stuck? See [Contact](../README.md#contact). Send no real personal data and no keys.

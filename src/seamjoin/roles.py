@@ -16,10 +16,13 @@ rights would change every other role in the client's database.
 
 import os
 import sys
+from contextlib import closing
 from typing import Any
 
 import psycopg2  # type: ignore[import-untyped]
 from psycopg2 import sql
+
+from seamjoin.pgerrors import reason
 
 SYNC, MCP = "seamjoin_sync", "seamjoin_mcp"
 SCHEMAS = ("raw", "raw_staging", "meta", "core", "business")
@@ -61,11 +64,14 @@ def setup(
 
 
 def main() -> int:
-    admin = psycopg2.connect(os.environ["SEAMJOIN_ADMIN_DB_URL"])
+    url = os.environ["SEAMJOIN_ADMIN_DB_URL"]
+    passwords = os.environ["SEAMJOIN_SYNC_PASSWORD"], os.environ["SEAMJOIN_MCP_PASSWORD"]
     try:
-        setup(admin, os.environ["SEAMJOIN_SYNC_PASSWORD"], os.environ["SEAMJOIN_MCP_PASSWORD"])
-    finally:
-        admin.close()
+        with closing(psycopg2.connect(url)) as admin:
+            setup(admin, *passwords)
+    except psycopg2.Error as e:  # its own text can quote a piece of a password
+        print(f"SEAMJOIN_ADMIN_DB_URL: {reason(e)}", file=sys.stderr)
+        return 1
     print(f"roles {SYNC} and {MCP} ready")
     return 0
 

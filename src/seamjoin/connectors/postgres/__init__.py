@@ -6,11 +6,12 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from seamjoin.config import Config
-from seamjoin.connectors.postgres.raw import changed, check_raw
+from seamjoin.connectors.postgres.raw import changed
 from seamjoin.connectors.postgres.reconcile import at, reconcile
 from seamjoin.connectors.postgres.settings import NAME, objects, settings
 from seamjoin.connectors.postgres.source import Source, SyncError
 from seamjoin.meta import Run
+from seamjoin.rawtable import check_raw
 
 __all__ = ["NAME", "Source", "SyncError", "check", "objects", "reconcile", "sync"]
 
@@ -35,7 +36,7 @@ def sync(
     source = clients.get("postgres") or Source(url)
     types = source.check(tables)
     for t in tables:
-        check_raw(conn, t, types[t.name])
+        check_raw(conn, NAME, f"postgres table {t.name}", t.raw, t.key, types[t.name])
     upper = at(upper_ms)
     load([changed(source, t, types[t.name], upper) for t in tables])
     runs = reconcile(source, tables, conn, upper_ms)

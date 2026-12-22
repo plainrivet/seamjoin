@@ -6,6 +6,7 @@ only as the names of environment variables), `translate/*.sql`, and a `.env` tha
 `.gitignore` excludes. The core is the same for every client and reads the folder it is given.
 """
 
+import hashlib
 import re
 import tomllib
 import zoneinfo
@@ -95,6 +96,25 @@ def named(settings: Any) -> set[str]:
         found = {v for k, v in settings.items() if k.endswith("_env") and isinstance(v, str)}
         return found.union(*(named(v) for v in settings.values()))
     return set()
+
+
+def place(url: str) -> str:
+    """Which database a Postgres URL means, as a short mark that shows none of its parts."""
+    db = parse_dsn(url)
+    text = f"{db.get('host')}:{db.get('port')}/{db.get('dbname')}"
+    return hashlib.sha256(text.encode()).hexdigest()[:12]
+
+
+def variable(section: Mapping[str, Any], key: str, where: str) -> str:
+    """The variable's name under `key` of a section of seamjoin.toml. Anything else is not shown:
+    it may be the key or the URL itself, written there by mistake."""
+    name = section.get(key)
+    if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z_]\w*", name.strip(), re.ASCII):
+        raise ConfigError(
+            f"seamjoin.toml: {where} needs {key}, the name of a variable (the value itself goes"
+            " into .env, not here)"
+        )
+    return name.strip()
 
 
 def timezone(settings: dict[str, Any]) -> str:

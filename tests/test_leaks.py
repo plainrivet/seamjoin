@@ -77,6 +77,7 @@ from seamjoin.demo.company import (
 from seamjoin.demo.hubspot import HubSpotState, serve
 from seamjoin.mcp.server import build_server
 from seamjoin.pgerrors import reason
+from seamjoin.roles import main as roles_main
 from seamjoin.roles import setup
 
 pytestmark = pytest.mark.db
@@ -665,6 +666,51 @@ def test_a_database_url_that_parses_wrongly_prints_no_piece_of_its_password(
     with pytest.raises(psycopg2.OperationalError) as caught:
         sync.run(config)
     assert not [piece for piece in ("SEC", "RET") if piece in chain(caught.value)]
+
+
+@pytest.mark.parametrize("password", ["SEC/RET", "pw%zzSECRET", "SECRET"])
+def test_the_demo_bookings_command_prints_no_piece_of_a_password(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], password: str
+) -> None:
+    monkeypatch.setenv("SEAMJOIN_BOOKINGS_SERVER_URL", f"postgresql://u:{password}@127.0.0.1:1/d")
+    assert bookings_db.main([]) == 1
+    said = "".join(capsys.readouterr())
+    assert said.startswith("SEAMJOIN_BOOKINGS_SERVER_URL: ")
+    assert "SEC" not in said and "RET" not in said
+
+
+def test_a_database_url_only_the_loader_cannot_read_is_refused_without_its_password(
+    tmp_path: Path,
+) -> None:
+    config = demo_config(
+        "host=127.0.0.1 dbname=d user=u password=SECRET", TOKEN, "x", str(tmp_path)
+    )
+    with pytest.raises(ConfigError, match="SEAMJOIN_DB_URL must look like postgresql://") as caught:
+        sync.run(config)
+    assert "SECRET" not in chain(caught.value)
+
+
+@pytest.mark.parametrize(("section", "key"), [("hubspot", "token_env"), ("postgres", "url_env")])
+def test_a_secret_written_in_place_of_a_variables_name_is_not_shown(
+    both_sources: tuple[Config, Any, Any, list[dict[str, Any]]], section: str, key: str
+) -> None:
+    config = both_sources[0]
+    wrong = {**config.settings, section: {**config.settings[section], key: "pat-SECRET:x@h/d"}}
+    with pytest.raises(ConfigError, match=f"needs {key}, the name of a variable") as caught:
+        sync.run(replace(config, settings=wrong))
+    assert "SECRET" not in chain(caught.value)
+
+
+@pytest.mark.parametrize("password", ["SEC/RET", "pw%zzSECRET", "SECRET"])
+def test_the_roles_command_prints_no_piece_of_a_password(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], password: str
+) -> None:
+    monkeypatch.setenv("SEAMJOIN_ADMIN_DB_URL", f"postgresql://u:{password}@127.0.0.1:1/d")
+    monkeypatch.setenv("SEAMJOIN_SYNC_PASSWORD", "SECRET-sync")
+    monkeypatch.setenv("SEAMJOIN_MCP_PASSWORD", "SECRET-mcp")
+    assert roles_main() == 1
+    said = "".join(capsys.readouterr())
+    assert said.startswith("SEAMJOIN_ADMIN_DB_URL: ") and "SEC" not in said and "RET" not in said
 
 
 def test_an_error_while_reading_the_source_quotes_no_value(

@@ -74,8 +74,8 @@ dlt documents [`lag`](https://dlthub.com/docs/general-usage/incremental/lag) and
 order; on the pages I read I found no word about pages that shift.
 
 **Whatever you do, compare.** Now and then, fetch the list of all ids with their change times from the source and
-compare it with your copy. It finds missing and old records whatever the cause, as long as that list itself is
-complete. seamjoin does it on every sync, and says in its answers when records are missing.
+compare it with your copy. It finds records that are missing or carry another change time, whatever the cause, as long
+as that list itself is complete. seamjoin does it on every sync, and says in its answers when records are missing.
 
 ## What this does not show
 

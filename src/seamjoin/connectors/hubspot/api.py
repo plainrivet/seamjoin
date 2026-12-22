@@ -31,10 +31,11 @@ from collections.abc import Iterator
 from datetime import datetime
 from typing import Any
 
+from dlt.common.normalizers.naming.snake_case import NamingConvention
 from dlt.sources.helpers.requests import Client
 from requests import RequestException
 
-from seamjoin.config import Config, ConfigError, SyncError
+from seamjoin.config import Config, ConfigError, SyncError, variable
 
 API_VERSION = "2026-09"
 SEARCH_PAGE = 200
@@ -204,8 +205,8 @@ class HubSpot:
         for o in self._list(f"/crm/owners/{API_VERSION}", {}):
             yield {
                 "id": o["id"],
-                "first_name": o.get("firstName"),
-                "last_name": o.get("lastName"),
+                "first_name": storable(o.get("firstName")),
+                "last_name": storable(o.get("lastName")),
             }
 
     def stages(self) -> Iterator[dict[str, Any]]:
@@ -226,7 +227,7 @@ class HubSpot:
                 yield {
                     "pipeline_id": pipeline["id"],
                     "id": s["id"],
-                    "label": s["label"],
+                    "label": storable(s["label"]),
                     "display_order": s["displayOrder"],
                     "is_closed": s["metadata"]["isClosed"] == "true",
                     "stage_group": self.stage_group_of.get(s["id"]),
@@ -251,14 +252,19 @@ def settings(config: Config) -> tuple[dict[str, dict[str, str]], str, str, dict[
     section = config.settings.get("hubspot")
     if not isinstance(section, dict):
         raise ConfigError("seamjoin.toml: no [hubspot] section")
-    token_env = section.get("token_env")
-    if not isinstance(token_env, str) or not token_env.strip():
-        raise ConfigError("seamjoin.toml: [hubspot] needs token_env, the token's variable name")
-    token = config.env.get(token_env.strip(), "").strip()
+    token_env = variable(section, "token_env", "[hubspot]")
+    token = config.env.get(token_env, "").strip()
     if not token:
-        raise ConfigError(f"missing setting: {token_env.strip()}")
+        raise ConfigError(f"missing setting: {token_env}")
+    if not re.fullmatch(r"[!-~]+", token):
+        raise ConfigError(
+            f"{token_env} is not a HubSpot key: it holds a space or a letter not in ASCII"
+        )
     base = config.env.get("SEAMJOIN_HUBSPOT_BASE_URL", "").strip().rstrip("/")
     return fields(section), token, base or HUBSPOT_API, stage_groups(section)
+
+
+NAMING = NamingConvention(max_length=63)  # dlt's names of columns, as Postgres takes them
 
 
 def fields(section: dict[str, Any]) -> dict[str, dict[str, str]]:
@@ -275,6 +281,11 @@ def fields(section: dict[str, Any]) -> dict[str, dict[str, str]]:
                 raise ConfigError(
                     f"seamjoin.toml: hubspot {object_type} field {name}: type must be "
                     f"{' or '.join(TYPES)}"
+                )
+            if NAMING.normalize_path(name) != name:  # raw would hold it under another name
+                raise ConfigError(
+                    f"seamjoin.toml: hubspot {object_type} field {name} is not supported: the loader"
+                    " would rename its column"
                 )
         if got.get(LAST_MODIFIED[object_type]) != "time":
             raise ConfigError(
@@ -322,6 +333,13 @@ def stage_groups(section: dict[str, Any]) -> dict[str, str]:
     return out
 
 
+def storable(value: Any) -> Any:
+    """Half of a cut emoji cannot be stored in Postgres: it becomes the replacement character."""
+    if not isinstance(value, str):
+        return value
+    return value.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
+
+
 def flatten(object_type: str, properties: tuple[str, ...], item: dict[str, Any]) -> dict[str, Any]:
     """One row for raw: id plus every requested property; a missing property stops the sync."""
     props = item["properties"]
@@ -331,7 +349,7 @@ def flatten(object_type: str, properties: tuple[str, ...], item: dict[str, Any])
             f"HubSpot {object_type} {item['id']}: property {', '.join(missing)} missing from the "
             "response (renamed or removed in HubSpot, or misspelled in seamjoin.toml?)"
         )
-    return {"id": item["id"], **{p: props[p] for p in properties}}
+    return {"id": item["id"], **{p: storable(props[p]) for p in properties}}
 
 
 def _association_links(batch: list[str], status: int, body: Any) -> dict[str, list[str]]:

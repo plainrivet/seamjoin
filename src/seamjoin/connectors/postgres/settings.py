@@ -23,7 +23,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any
 
-from seamjoin.config import Config, ConfigError
+from seamjoin.config import Config, ConfigError, variable
 
 NAME = "postgres"
 TABLE_KEYS = {"key", "changed", "columns"}
@@ -65,12 +65,10 @@ def settings(config: Config) -> tuple[str, tuple[Table, ...]]:
     section = config.settings[NAME]
     if not isinstance(section, dict):
         raise ConfigError("seamjoin.toml: [postgres] must be a table")
-    variable = section.get("url_env")
-    if not isinstance(variable, str) or not variable.strip():
-        raise ConfigError("seamjoin.toml: [postgres] needs url_env, the name of a variable")
-    url = config.env.get(variable.strip(), "").strip()
+    url_env = variable(section, "url_env", "[postgres]")
+    url = config.env.get(url_env, "").strip()
     if not url:
-        raise ConfigError(f"missing setting: {variable.strip()}")
+        raise ConfigError(f"missing setting: {url_env}")
     tables = []
     for name in objects(config.settings):
         got = section[name]

@@ -62,7 +62,7 @@ def status(config: Config) -> int:
         cur.execute(REFUSAL)
         refused = cur.fetchone()
         never = sorted(named - {r[:2] for r in latest})
-        good = bool(latest) and all(row[4] for row in latest) and not never
+        good = bool(latest) and all(row[4] for row in latest)
         running = any(row[7] == STARTED for row in latest)
         limit, now = stale_after(config.settings), datetime.now(UTC)
         for row in _lines(latest):

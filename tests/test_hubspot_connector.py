@@ -7,6 +7,7 @@ Oracle: reconciliation (a separate function) compares the full id set in the emu
 """
 
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -14,6 +15,7 @@ import threading
 import time
 import tomllib
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -24,7 +26,7 @@ from deployment import DEMO, demo_config, hubspot_only
 from testdb import ADMIN_URL
 
 from seamjoin import sync
-from seamjoin.config import Config
+from seamjoin.config import Config, ConfigError, SyncError
 from seamjoin.connectors import hubspot
 from seamjoin.connectors.hubspot import HubSpot, reconcile
 from seamjoin.demo.company import ARCHIVED_DEAL_ID, generate
@@ -42,7 +44,7 @@ ANCHOR = SYNC_AT - timedelta(days=1)
 PROPERTIES = tomllib.loads((DEMO / "seamjoin.toml").read_text())["hubspot"]  # fields per object
 
 
-# The results of the source's syncs, without the marks of their start (test_state.py)
+# The results of the source's syncs, without the marks of their start (test_sync_state.py)
 RESULTS = "FROM meta.sync_runs WHERE source <> 'seamjoin' AND error IS DISTINCT FROM 'started'"
 TABLES = ("hubspot_contacts", "hubspot_deals", "hubspot_owners", "hubspot_deal_stages")
 V, TS = "character varying", "timestamp with time zone"
@@ -74,7 +76,10 @@ def _connect() -> Any:
 def conn(test_database: None) -> Iterator[Any]:
     c = _connect()
     with c.cursor() as cur:
-        cur.execute("DROP SCHEMA IF EXISTS raw CASCADE; DROP SCHEMA IF EXISTS meta CASCADE")
+        cur.execute(
+            "DROP SCHEMA IF EXISTS raw CASCADE; DROP SCHEMA IF EXISTS raw_staging CASCADE;"
+            " DROP SCHEMA IF EXISTS meta CASCADE"
+        )
     c.commit()
     yield c
     c.close()
@@ -622,6 +627,79 @@ def test_a_field_added_to_the_config_reaches_raw(
         assert cur.fetchone() == (datetime(2026, 11, 20, 10, tzinfo=UTC),)
 
 
+def test_a_field_whose_type_changed_stops_the_sync_until_raw_is_dropped(
+    conn: Any, state: HubSpotState, config: Config, tmp_path: Path
+) -> None:
+    base, work = config.env["SEAMJOIN_HUBSPOT_BASE_URL"], str(config.pipelines_dir)
+    deal = min(source_ids(state, "deals"))
+    state.update("deals", deal, closedate="2026-11-20T10:00:00.000Z")
+    folder = deployment_with(tmp_path, 'closedate = "time"\n')
+    run(demo_config(DB_URL, TOKEN, base, work, folder))
+    toml = folder / "seamjoin.toml"
+    for old, new, kind in (("time", "text", "text"), ("text", "time", "timestamp")):  # and back
+        toml.write_text(toml.read_text().replace(f'closedate = "{old}"', f'closedate = "{new}"'))
+        config = demo_config(DB_URL, TOKEN, base, work, folder)
+        with pytest.raises(SyncError, match=f"closedate is read as {kind} but raw") as caught:
+            run(config)
+        steps = re.search(r"run: (DROP TABLE.*?), and sync", str(caught.value))
+        assert steps
+        with conn.cursor() as cur:
+            cur.execute(steps[1])
+        conn.commit()
+        assert_in_step(conn, state, run(config))
+    with conn.cursor() as cur:
+        cur.execute("SELECT closedate FROM raw.hubspot_deals WHERE id = %s", (deal,))
+        assert cur.fetchone() == (datetime(2026, 11, 20, 10, tzinfo=UTC),)
+
+
+@pytest.mark.parametrize("name", ["is_vip_", "2nd_phone", "a" * 64])
+def test_a_field_the_loader_would_rename_is_refused(
+    config: Config, tmp_path: Path, name: str
+) -> None:
+    renamed = demo_config(DB_URL, TOKEN, config.env["SEAMJOIN_HUBSPOT_BASE_URL"],
+                          str(config.pipelines_dir), deployment_with(tmp_path, f'{name} = "text"\n'))  # fmt: skip
+    with pytest.raises(ConfigError, match=f"field {name} is not supported"):
+        run(renamed)
+
+
+def test_half_of_a_cut_emoji_does_not_stop_the_sync(
+    conn: Any, state: HubSpotState, config: Config
+) -> None:
+    deal = min(source_ids(state, "deals"))
+    state.update("deals", deal, dealname="Boiler \ud83d \U0001f600")
+    state.owners[0]["firstName"] = "Ann \ud83d"
+    assert all(r.ok for r in run(config))
+    with conn.cursor() as cur:
+        cur.execute("SELECT dealname FROM raw.hubspot_deals WHERE id = %s", (deal,))
+        assert cur.fetchone() == ("Boiler \ufffd \U0001f600",)
+        cur.execute(
+            "SELECT first_name FROM raw.hubspot_owners WHERE id = %s", (state.owners[0]["id"],)
+        )
+        assert cur.fetchone() == ("Ann \ufffd",)
+
+
+@pytest.mark.parametrize("token", ["pat-n\u0430-SECRET", "pat-na SECRET", "pat\nSECRET"])
+def test_a_key_that_cannot_be_one_is_refused_and_not_shown(config: Config, token: str) -> None:
+    wrong = replace(config, env={**config.env, "SEAMJOIN_HUBSPOT_TOKEN": token})
+    with pytest.raises(ConfigError, match="SEAMJOIN_HUBSPOT_TOKEN is not a HubSpot key") as caught:
+        sync.run(wrong)
+    assert "SECRET" not in chain(caught.value)
+
+
+@pytest.mark.parametrize("text", ["next spring", "2026-01-01x10:00", "1200"])
+def test_a_text_in_a_time_field_stops_the_sync_and_is_not_shown(
+    conn: Any, state: HubSpotState, config: Config, tmp_path: Path, text: str
+) -> None:
+    deal = min(source_ids(state, "deals"))
+    state.update("deals", deal, closedate=text)
+    timed = demo_config(DB_URL, TOKEN, config.env["SEAMJOIN_HUBSPOT_BASE_URL"],
+                        str(config.pipelines_dir), deployment_with(tmp_path, 'closedate = "time"\n'))  # fmt: skip
+    with pytest.raises(Exception) as caught:
+        run(timed)
+    said = chain(caught.value)
+    assert f'HubSpot deals {deal}: closedate is "time"' in said and text not in said
+
+
 def test_a_configured_field_hubspot_lacks_stops_the_sync_by_name(
     conn: Any, config: Config, tmp_path: Path
 ) -> None:
@@ -636,7 +714,6 @@ def test_a_configured_field_hubspot_lacks_stops_the_sync_by_name(
 def test_a_connector_failure_is_recorded_for_that_connector_only(
     conn: Any, state: HubSpotState, config: Config, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from dataclasses import replace
     from types import SimpleNamespace
 
     from seamjoin import connectors
@@ -662,9 +739,6 @@ def test_a_connector_failure_is_recorded_for_that_connector_only(
 
 
 def test_a_deployment_without_a_known_source_is_refused(config: Config) -> None:
-    from dataclasses import replace
-
-    from seamjoin.config import ConfigError
 
     with pytest.raises(ConfigError, match=r"configures no source: expected one of \[hubspot\]"):
         sync.run(replace(config, settings={}), now_ms=SYNC_MS)
@@ -761,8 +835,6 @@ def test_a_field_the_core_reads_cannot_be_left_out(
     conn: Any, config: Config, tmp_path: Path, field: str
 ) -> None:
     # On a database that has it, it would stay as it was, or empty for new rows, without a word.
-    from seamjoin.config import ConfigError
-
     run(config)
     folder = deployment_with(tmp_path)
     toml = folder / "seamjoin.toml"
@@ -777,9 +849,6 @@ def test_a_field_the_core_reads_cannot_be_left_out(
 
 def test_a_configuration_error_stops_the_sync_before_it_begins(conn: Any, config: Config) -> None:
     # nothing is marked as started; the command itself then leaves its mark (test_sync_state)
-    from dataclasses import replace
-
-    from seamjoin.config import ConfigError
 
     run(config)
     with conn.cursor() as cur:
@@ -1203,8 +1272,6 @@ def deal_groups(conn: Any) -> dict[str, str | None]:
 def test_a_wrong_stage_group_setting_stops_the_sync_before_anything_is_written(
     conn: Any, config: Config, tmp_path: Path, groups: str, message: str
 ) -> None:
-    from seamjoin.config import ConfigError
-
     with pytest.raises(ConfigError, match=message):
         run(with_groups(tmp_path, config, groups))
     with conn.cursor() as cur:

@@ -11,10 +11,12 @@ from seamjoin.connectors.hubspot.source import (
     deal_links,
     deals_to_link,
     drop_orphan_links,
+    field_types,
     reread,
     resources,
 )
 from seamjoin.meta import Run
+from seamjoin.rawtable import check_raw
 
 __all__ = [
     "NAME", "HubSpot", "SyncError", "check", "objects", "reconcile", "reread",
@@ -47,6 +49,8 @@ def sync(
     config (tests set paging and pacing)."""
     hub = clients.get("hub") or HubSpot(config)
     hub.check_fields()
+    for o in OBJECTS:
+        check_raw(conn, NAME, f"HubSpot {o}", f"hubspot_{o}", "id", field_types(hub.fields[o]))
     load(resources(hub, upper_ms))
     runs = reconcile(hub, conn, upper_ms)
     # The cursor is already past lost records: no later sync would read them until they change

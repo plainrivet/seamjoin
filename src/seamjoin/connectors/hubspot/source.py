@@ -4,11 +4,12 @@ Every column is declared, and every resource asks dlt to create its table even w
 rows: dlt creates a table only from data, and an account with no contacts or owners would
 otherwise have no table for reconciliation and `core` to read, so every sync failed."""
 
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from datetime import datetime
 from typing import Any
 
 import dlt
+from dlt.common.data_types import coerce_value
 from dlt.sources import DltResource
 
 from seamjoin.connectors.hubspot.api import HubSpot, SyncError
@@ -46,21 +47,49 @@ def stages_or_stop(rows: Iterator[dict[str, Any]]) -> Iterator[dict[str, Any]]:
     yield from got
 
 
+def field_types(fields: Mapping[str, str]) -> dict[str, str]:
+    """dlt's type of each column of an object's table in raw."""
+    return {"id": "text"} | {p: "timestamp" if k == "time" else "text" for p, k in fields.items()}
+
+
+def is_time(text: str) -> bool:
+    """Python and dlt both read it: Python takes "2026-01-01x10:00", dlt takes "1200"."""
+    try:
+        datetime.fromisoformat(text)
+        coerce_value("timestamp", "text", text)
+    except ValueError:  # its text quotes the value
+        return False
+    return True
+
+
+def real_times(
+    object_type: str, fields: Mapping[str, str], rows: Iterator[dict[str, Any]]
+) -> Iterator[dict[str, Any]]:
+    """The rows, stopping at a text that is no time in a field declared "time": dlt would leave
+    the column empty and put the text into a column of its own."""
+    times = [p for p, kind in fields.items() if kind == "time"]
+    for row in rows:
+        for p in times:
+            if row[p] and not is_time(row[p]):  # empty stays empty
+                raise SyncError(
+                    f'HubSpot {object_type} {row["id"]}: {p} is "time" in seamjoin.toml, but its'
+                    ' value is not a date or a time; declare the field as "text"'
+                )
+        yield row
+
+
 def changed(
     hub: HubSpot, object_type: str, upper_ms: int, since_ms: int | None = None
 ) -> DltResource:
     """Records changed before `upper_ms`, from the cursor or, given `since_ms` (a second read of
     lost records), from there; every record when the configured fields changed. The cursor then moves to `upper_ms`: after a second read it is
     there already, since that read follows a good first load in the same sync."""
-    types = {"id": "text"} | {
-        p: "timestamp" if kind == "time" else "text" for p, kind in hub.fields[object_type].items()
-    }
 
     @dlt.resource(
         name=f"hubspot_{object_type}",
         primary_key="id",
         write_disposition="merge",
-        columns=columns(types),
+        columns=columns(field_types(hub.fields[object_type])),
     )
     def read() -> Iterator[Any]:
         state = dlt.current.resource_state()
@@ -73,7 +102,8 @@ def changed(
             lower = 0
         else:
             lower = int(state.get("cursor_ms", 0))
-        yield from with_table(hub.changed(object_type, lower, upper_ms))
+        rows = hub.changed(object_type, lower, upper_ms)
+        yield from with_table(real_times(object_type, hub.fields[object_type], rows))
         # dlt saves resource state only when the whole extract finishes and ships it in the
         # same load package; a load that does not finish keeps the
         # cursor of the last one that did (see sync._loader).

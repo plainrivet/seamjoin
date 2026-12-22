@@ -27,6 +27,7 @@ import psycopg2  # type: ignore[import-untyped]
 import pytest
 from deployment import hubspot_only
 from dlt.common.normalizers.naming.snake_case import NamingConvention
+from dlt.pipeline.exceptions import PipelineStepFailed
 from dlt.pipeline.state_sync import decompress_state
 from psycopg2 import sql
 from testdb import ADMIN_URL, HELD, MAINTENANCE_URL
@@ -209,7 +210,7 @@ def difference(conn: Any, src: Any, columns: str = COLUMNS) -> int:
 
 
 def meta(conn: Any) -> list[tuple[Any, ...]]:
-    """The results of the source's syncs, without the marks of their start (test_state.py)."""
+    """The results of the source's syncs, without the marks of their start (test_sync_state.py)."""
     return rows(
         conn,
         "SELECT source, object, ok, source_count, raw_count, deleted, lost, lost_ids,"
@@ -823,6 +824,68 @@ def test_names_dlt_would_rewrite_and_the_name_sync_are_refused(
         postgres.check(config)
 
 
+@pytest.mark.parametrize("empty_at_first", [False, True])
+def test_another_database_under_the_same_name_is_read_from_the_start(
+    conn: Any, src: Any, config: Config, monkeypatch: pytest.MonkeyPatch, empty_at_first: bool
+) -> None:
+    fill(src, 3)
+    assert all(r.ok for r in run(config))
+    with src.cursor() as cur:  # the same keys and times, other people
+        cur.execute("UPDATE visits SET client_name = 'other ' || id")
+    monkeypatch.setattr(Spy, "place", lambda _: "elsewhere")
+    if empty_at_first:  # its dump is restored after one sync
+        with src.cursor() as cur:
+            cur.execute("CREATE TABLE dump AS TABLE visits")
+            cur.execute("TRUNCATE visits")
+        assert any(r.refused_empty_source for r in run(config))
+        with src.cursor() as cur:
+            cur.execute("INSERT INTO visits SELECT * FROM dump")
+            cur.execute("DROP TABLE dump")
+    assert all(r.ok for r in run(config))
+    names = rows(conn, "SELECT client_name FROM raw.postgres_visits ORDER BY id")
+    assert names == [("other 1",), ("other 2",), ("other 3",)]
+    assert Source("postgresql://u:p@h/a").place() != Source("postgresql://u:p@h/b").place()
+
+
+def test_a_policy_that_hides_rows_stops_the_sync_and_deletes_nothing(
+    conn: Any, src: Any, config: Config
+) -> None:
+    fill(src, 5)
+    assert all(r.ok for r in run(config))
+    reader = f"seamjoin_mcp_t_{os.getpid()}_{secrets.token_hex(3)}"
+    spy = Spy()
+    spy._url = SOURCE_URL.replace(str(urlsplit(SOURCE_URL).username), reader, 1)
+    with src.cursor() as cur:
+        password = urlsplit(SOURCE_URL).password
+        cur.execute(f"CREATE ROLE {reader} LOGIN PASSWORD %s", (password,))
+        try:
+            cur.execute(f"GRANT USAGE ON SCHEMA public TO {reader}")
+            cur.execute(f"GRANT SELECT ON visits TO {reader}")
+            assert all(r.ok for r in run(config, spy))
+            cur.execute("ALTER TABLE visits ENABLE ROW LEVEL SECURITY")
+            cur.execute("CREATE POLICY part ON visits USING (id < 3)")
+            with pytest.raises(PipelineStepFailed, match='security policy for table "visits"'):
+                run(config, spy)
+        finally:
+            cur.execute(f"DROP OWNED BY {reader}; DROP ROLE {reader}")
+    assert rows(conn, "SELECT count(*) FROM raw.postgres_visits") == [(5,)]
+
+
+@pytest.mark.parametrize("ahead, lost", [(timedelta(hours=2), ("2", "3")), (timedelta(0), ())])
+def test_a_row_dated_in_the_future_is_reported_until_it_is_read(
+    conn: Any, src: Any, tmp_path: Path, ahead: timedelta, lost: tuple[str, ...]
+) -> None:
+    fill(src, 2)
+    config = deployment(tmp_path, visits_toml(), TRANSLATE)
+    assert all(r.ok for r in run(config))
+    at = datetime.now(UTC) + ahead
+    with src.cursor() as cur:
+        cur.execute("UPDATE visits SET changed_at = %s WHERE id = 2", (at,))
+        cur.execute("INSERT INTO visits (id, changed_at) VALUES (3, %s)", (at,))
+    (visits,) = [r for r in run(config) if r.object == "visits"]
+    assert visits.lost_ids == lost and visits.ok == (not lost)
+
+
 def test_a_number_json_cannot_hold_arrives_empty_and_stops_nothing(
     conn: Any, src: Any, tmp_path: Path
 ) -> None:
@@ -974,6 +1037,7 @@ def forget(conn: Any, config: Config, message: str) -> None:
         "DELETE FROM meta.layers",
         "DELETE FROM raw._dlt_pipeline_state WHERE pipeline_name = 'seamjoin_postgres'",
         "DELETE FROM raw._dlt_version WHERE schema_name = 'seamjoin_postgres'",
+        "DELETE FROM raw_staging._dlt_version WHERE schema_name = 'seamjoin_postgres'",
     ):
         assert step in message
         if step.startswith(("DROP", "DELETE")):

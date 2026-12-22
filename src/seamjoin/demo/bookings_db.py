@@ -9,6 +9,7 @@ is the local `docker compose` container, whose password is for that container on
 
 import argparse
 import os
+import sys
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -17,6 +18,7 @@ import psycopg2  # type: ignore[import-untyped]
 from psycopg2 import sql
 
 from seamjoin.demo.bookings import VISIT_STATUSES, VISIT_TYPES, generate
+from seamjoin.pgerrors import reason
 
 DEFAULT_SERVER_URL = "postgresql://seamjoin:seamjoin_local@127.0.0.1:56432/postgres"
 DEFAULT_DATABASE = "seamjoin_bookings"
@@ -98,7 +100,7 @@ def build(server_url: str, database: str, seed: int, now: datetime) -> int:
     return load_visits(database_url(server_url, database), generate(seed, now)["visits"])
 
 
-def main(argv: list[str] | None = None) -> None:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--database", default=DEFAULT_DATABASE)
     parser.add_argument("--seed", type=int, default=1)
@@ -106,9 +108,14 @@ def main(argv: list[str] | None = None) -> None:
     args = parser.parse_args(argv)
     now = datetime.fromisoformat(args.now)
     server_url = os.environ.get("SEAMJOIN_BOOKINGS_SERVER_URL", DEFAULT_SERVER_URL)
-    rows = build(server_url, args.database, args.seed, now)
+    try:
+        rows = build(server_url, args.database, args.seed, now)
+    except psycopg2.Error as e:  # its own text can quote a piece of a password
+        print(f"SEAMJOIN_BOOKINGS_SERVER_URL: {reason(e)}", file=sys.stderr)
+        return 1
     print(f"{rows} visits in database {args.database}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

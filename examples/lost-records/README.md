@@ -6,7 +6,7 @@ uv run python examples/lost-records/lost_records.py
 
 No Docker, no database, no account. Everything runs against the emulator in
 `src/seamjoin/demo/hubspot.py`, **not against live HubSpot**. The emulator treats the search
-cursor `after` as a position in the current result list; we have not checked that live HubSpot
+cursor `after` as a position in the current result list; I have not checked that live HubSpot
 does the same.
 
 The emulator holds 1200 deals. A first run reads them in pages of 200; after the third page, 30

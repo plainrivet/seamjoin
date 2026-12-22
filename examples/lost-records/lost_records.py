@@ -5,7 +5,6 @@ third search page of the first run, 30 deals are renamed. Then each reader runs 
 Exit status 1 if seamjoin's reader is missing a deal or holds an old version of one.
 """
 
-import os
 import sys
 import tempfile
 import tomllib
@@ -14,12 +13,12 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-os.environ["RUNTIME__DLTHUB_TELEMETRY"] = "false"
+from seamjoin.config import Config  # before dlt: importing seamjoin sets dlt up
 
+# isort: split
 import dlt
 from dlt_standard import source as standard_source
 
-from seamjoin.config import Config
 from seamjoin.connectors.hubspot import HubSpot
 from seamjoin.connectors.hubspot.source import changed
 from seamjoin.demo.hubspot import HubSpotState, serve

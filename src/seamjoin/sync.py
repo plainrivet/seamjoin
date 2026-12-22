@@ -4,7 +4,6 @@ then rebuild `core` and `business`. One sync at a time: a second one refuses.
 Run: seamjoin sync --deployment <folder>   (or python -m seamjoin.sync with SEAMJOIN_DEPLOYMENT)
 """
 
-import hashlib
 import os
 import shutil
 import sys
@@ -17,11 +16,11 @@ from typing import Any
 import dlt
 import psycopg2  # type: ignore[import-untyped]  # no stubs: not downloading types-psycopg2
 from dlt.common.pipeline import get_dlt_pipelines_dir
+from dlt.destinations.impl.postgres.configuration import PostgresCredentials
 from dlt.pipeline.exceptions import PipelineStepFailed
-from psycopg2.extensions import parse_dsn  # type: ignore[import-untyped]
 
 from seamjoin import layers
-from seamjoin.config import Config, ConfigError, SyncError, add_env_file, load
+from seamjoin.config import Config, ConfigError, SyncError, add_env_file, load, place
 from seamjoin.connectors import configured
 from seamjoin.meta import OWN, REFUSED, STARTED, VIEWS, Run, ensure_table, record
 from seamjoin.pgerrors import reason
@@ -114,7 +113,14 @@ def _run_all(config: Config, now_ms: int | None, clients: dict[str, Any]) -> lis
 
 
 def _checked(config: Config) -> list[ModuleType]:
-    """The configured connectors, their settings checked."""
+    """The configured connectors, their settings checked, and the URL as dlt reads it: its own
+    error, met later, quotes the whole text with the password."""
+    try:
+        PostgresCredentials(config.db_url)
+    except Exception:  # noqa: BLE001 - whatever dlt raises, none of it is shown
+        raise ConfigError(
+            "SEAMJOIN_DB_URL must look like postgresql://<user>:<password>@<host>:<port>/<database>"
+        ) from None
     connectors = configured(config.settings)
     for connector in connectors:
         connector.check(config)
@@ -124,10 +130,8 @@ def _checked(config: Config) -> list[ModuleType]:
 def _work(config: Config) -> Path:
     """Where dlt works: a folder of this database only. In a shared one a sync could load another
     installation's rows into its own database, or delete the files of a sync that is running."""
-    db = parse_dsn(config.db_url)
-    place = f"{db.get('host')}:{db.get('port')}/{db.get('dbname')}"
     base = Path(config.pipelines_dir or get_dlt_pipelines_dir())
-    return base / f"seamjoin_{hashlib.sha256(place.encode()).hexdigest()[:12]}"
+    return base / f"seamjoin_{place(config.db_url)}"
 
 
 def _loader(name: str, config: Config) -> Any:

@@ -9,6 +9,9 @@ reading code (`Source.ids` is its own query).
   with an older time; a time set backwards). Times are compared with their microseconds. Any lost
   key marks the run not ok. The run carries the earliest change time of the lost keys, rounded
   down to the millisecond, for the sync to read them once more.
+- Lost too: such a key whose change time is more than AHEAD past this computer's clock (the
+  application's clock is fast, or it wrote local time as UTC). No sync reads the row until then,
+  so it is reported, not read again.
 
 Limit: a row changed without its change time changing is not seen, except a row at the last time
 read, which every sync reads again.
@@ -25,6 +28,7 @@ from seamjoin.meta import Run
 
 EPOCH = datetime(1970, 1, 1, tzinfo=UTC)
 MILLISECOND = timedelta(milliseconds=1)
+AHEAD = timedelta(minutes=5)  # clocks may differ a little
 
 
 def at(ms: int) -> datetime:
@@ -36,6 +40,7 @@ def reconcile(source: Source, tables: tuple[Table, ...], conn: Any, as_of_ms: in
     runs = []
     for t in tables:
         listed = source.ids(t)
+        future = datetime.now(UTC) + AHEAD
         raw = sql.Identifier("raw", t.raw)
         with conn.cursor() as cur:
             cur.execute(
@@ -55,9 +60,9 @@ def reconcile(source: Source, tables: tuple[Table, ...], conn: Any, as_of_ms: in
         lost = {
             i: mod
             for i, mod in listed.items()
-            if mod < as_of and (i not in in_raw or in_raw[i] != mod)
+            if (mod < as_of or mod > future) and (i not in in_raw or in_raw[i] != mod)
         }
-        earliest = min(lost.values(), default=None)
+        earliest = min((mod for mod in lost.values() if mod < as_of), default=None)
         run = Run(
             source=NAME,
             object=t.name,

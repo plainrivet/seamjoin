@@ -31,7 +31,7 @@ from typing import Any
 import psycopg2  # type: ignore[import-untyped]
 from psycopg2 import sql
 
-from seamjoin.config import SyncError
+from seamjoin.config import SyncError, place
 from seamjoin.connectors.postgres.settings import Table
 from seamjoin.pgerrors import reason
 
@@ -88,13 +88,18 @@ class Source:
         self._url = url  # holds the password: never in a message, a repr or meta
         self.page = page
 
+    def place(self) -> str:
+        return place(self._url)
+
     def __repr__(self) -> str:
         return "Source()"
 
     def connect(self) -> Any:
+        # row_security=off: Postgres refuses to read a table whose policy hides rows from this
+        # role. Otherwise the hidden rows would look deleted, and the copy would lose them.
         options = (
             f"-c default_transaction_read_only=on -c statement_timeout={STATEMENT_TIMEOUT_MS}"
-            f" -c idle_in_transaction_session_timeout={IDLE_TIMEOUT_MS} -c TimeZone=UTC"
+            f" -c idle_in_transaction_session_timeout={IDLE_TIMEOUT_MS} -c TimeZone=UTC -c row_security=off"
         )
         try:
             conn = psycopg2.connect(
