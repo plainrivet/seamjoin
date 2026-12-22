@@ -7,7 +7,7 @@
   any role, so no SET ROLE; statement_timeout as a role default.
 
 Access is checked by Postgres alone: seamjoin has no access checks in Python.
-What seamjoin_mcp can still do, as any role (measured in a review; the MCP server runs only its
+What seamjoin_mcp can still do, as any role (tried by hand; the MCP server runs only its
 own fixed queries, so these need the role's password, not a crafted question): change its own
 password and its own settings, statement_timeout included; create temp tables and large objects;
 take advisory locks; see table names and row-count statistics in pg_catalog. Revoking PUBLIC's

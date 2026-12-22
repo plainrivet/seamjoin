@@ -27,7 +27,7 @@ MAX_TURNS = 6  # model requests per case: it needs two, a model looping on the t
 MAX_TOKENS = 16000
 # USD per million tokens: input, output, cache write (5 minutes), cache read.
 # https://platform.claude.com/docs/en/about-claude/pricing (input and output read 19.12.2026; the
-# cache prices are from Anthropic's claude-api skill, its copy of 03.11.2026).
+# cache prices as of 03.11.2026).
 PRICES = {
     "claude-opus-5-5": (4.0, 20.0, 5.0, 0.20),
     "claude-sonnet-5-5": (2.0, 10.0, 2.5, 0.10),

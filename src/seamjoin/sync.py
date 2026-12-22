@@ -5,14 +5,18 @@ Run: seamjoin sync --deployment <folder>   (or python -m seamjoin.sync with SEAM
 """
 
 import os
+import shutil
 import sys
 import time
+from collections.abc import Callable
 from contextlib import closing, suppress
+from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 import dlt
 import psycopg2  # type: ignore[import-untyped]  # no stubs: not downloading types-psycopg2
+from dlt.common.pipeline import get_dlt_pipelines_dir
 from dlt.pipeline.exceptions import PipelineStepFailed
 
 from seamjoin import layers
@@ -53,9 +57,6 @@ def run(config: Config, *, now_ms: int | None = None, **clients: Any) -> list[Ru
 def _run_all(config: Config, now_ms: int | None, clients: dict[str, Any]) -> list[Run]:
     connectors = _checked(config)  # a configuration error stops the sync before meta is written
     upper_ms = (now_ms if now_ms is not None else int(time.time() * 1000)) - SEARCH_LAG_MS
-    options: dict[str, Any] = (
-        {"pipelines_dir": config.pipelines_dir} if config.pipelines_dir else {}
-    )
     objects = {c.NAME: c.objects(config.settings) for c in connectors}
     try:
         guard = _lock(config.db_url)  # before dlt: two syncs would share its working folder
@@ -74,7 +75,7 @@ def _run_all(config: Config, now_ms: int | None, clients: dict[str, Any]) -> lis
             # A connector's failure is recorded for its objects only; the next connector still
             # runs, and the sync then raises the first failure.
             try:
-                load = _loader(connector.NAME, config, options)
+                load = _loader(connector.NAME, config)
                 with closing(psycopg2.connect(config.db_url)) as conn:
                     done = connector.sync(config, load, conn, upper_ms, clients)
                     _check_lock(guard)
@@ -119,30 +120,47 @@ def _checked(config: Config) -> list[ModuleType]:
     return connectors
 
 
-def _loader(name: str, config: Config, options: dict[str, Any]) -> Any:
-    """Runs dlt resources into `raw`, one dlt pipeline per connector. A load interrupted earlier
-    (kill, crash) leaves a package that dlt would load INSTEAD of extracting anything new; it is
-    loaded first, then the new resources."""
-    pipeline = dlt.pipeline(
-        pipeline_name=f"seamjoin_{name}",
-        destination=dlt.destinations.postgres(credentials=config.db_url),
-        dataset_name="raw",
-        **options,
-    )
-    if pipeline.has_pending_data:
-        _load(pipeline)
+def _loader(name: str, config: Config) -> Any:
+    """Runs dlt resources into `raw`, one dlt pipeline per connector.
+
+    dlt's working folder (~/.dlt/pipelines by default) is deleted before and after each load. It
+    holds a copy of the rows, which would outlive a person's deletion from the source and from
+    raw. It also holds what a killed or refused load left, which dlt would first try to finish;
+    when a row had reached Postgres just before a kill, it is refused each time, for ever. Without
+    the folder dlt takes the cursor of the last finished load from `raw`: the rows are read
+    again and merged by key."""
+    folder = Path(config.pipelines_dir or get_dlt_pipelines_dir()) / f"seamjoin_{name}"
+
+    def forget() -> None:
+        if folder.exists():
+            shutil.rmtree(folder)
 
     def load(resources: list[Any]) -> None:
-        _load(pipeline, resources)
-        _delete_loaded_files(pipeline)
+        pipeline = dlt.pipeline(
+            pipeline_name=folder.name,
+            pipelines_dir=str(folder.parent),
+            destination=dlt.destinations.postgres(credentials=config.db_url),
+            dataset_name="raw",
+        )
+        try:
+            _dlt(pipeline.run, resources)
+        finally:
+            forget()
 
+    forget()
     return load
 
 
-def _load(pipeline: Any, *resources: Any) -> None:
+def _dlt(call: Callable[..., Any], *args: Any) -> None:
+    """Runs a step of dlt; its errors come out without a row's value, and Ctrl-C as Ctrl-C."""
     try:
-        pipeline.run(*resources)
+        call(*args)
     except PipelineStepFailed as e:
+        inner: BaseException | None = e
+        while inner:  # dlt wraps Ctrl-C too: taken for a failure, the sync would go on
+            if isinstance(inner, KeyboardInterrupt):
+                raise KeyboardInterrupt from None
+            inner = inner.__cause__ or inner.__context__
         if e.step not in ("normalize", "load"):
             raise  # reading the source: the connectors' own errors, written without a row's value
         cause: BaseException = e
@@ -150,7 +168,7 @@ def _load(pipeline: Any, *resources: Any) -> None:
             cause = cause.__cause__
         why = reason(cause) if isinstance(cause, psycopg2.Error) else type(cause).__name__
         raise SyncFailed(
-            f"{e.step} into raw failed: {why}; the next sync tries the same data again"
+            f"{e.step} into raw failed: {why}; the next sync reads the same data again"
         ) from None
 
 
@@ -195,17 +213,6 @@ def _check_lock(guard: Any) -> None:
             "the connection that kept other syncs out was lost, so another may have run at the same"
             " time: this one does not count as finished"
         ) from None
-
-
-def _delete_loaded_files(pipeline: Any) -> None:
-    """dlt keeps a compressed copy of every loaded package in its working folder (~/.dlt/pipelines
-    by default) and never removes it: personal data would outlive its deletion from HubSpot and
-    from raw. Once a load is in Postgres, its files go. A failed package stays:
-    dlt needs it to finish the load. `_get_load_storage` is private: pyproject holds dlt to the
-    minor version it was tested on, and if it goes, every sync stops here with AttributeError,
-    after the load, recorded as failed (test_leaks reads the folder for personal data)."""
-    for load_id in pipeline.list_completed_load_packages():
-        pipeline._get_load_storage().delete_loaded_package(load_id)
 
 
 def _mark(db_url: str, upper_ms: int, error: str, objects: dict[str, tuple[str, ...]]) -> None:

@@ -298,17 +298,7 @@ def run(server_url: str, *, prefix: str = PREFIX, now: datetime | None = None) -
         )
 
 
-def _stopped(e: BaseException | None) -> bool:
-    """Ctrl-C, also when dlt caught it during a load and raised an error of its own from it."""
-    while e and not isinstance(e, KeyboardInterrupt):
-        e = e.__cause__ or e.__context__
-    return e is not None
-
-
 def main() -> int:
-    # Without this dlt takes the first Ctrl-C during a load for itself, and may then finish the
-    # load and go on. Nothing here is worth finishing: the next run makes all of it anew.
-    os.environ["RUNTIME__INTERCEPT_SIGNALS"] = "false"
     for name in ("NO_PROXY", "no_proxy"):  # the emulated HubSpot is on this machine
         kept = os.environ.get(name) or os.environ.get(name.swapcase())
         os.environ[name] = ",".join(filter(None, (kept, "127.0.0.1", "localhost")))
@@ -324,7 +314,7 @@ def main() -> int:
         run(local_postgres(port, password))
     except BaseException as e:
         sys.stdout.flush()  # into a file or a pipe too, what was done stands before the error
-        if _stopped(e):
+        if isinstance(e, KeyboardInterrupt):
             print("seamjoin demo: stopped; run it again at any time", file=sys.stderr)
             return 130
         if isinstance(e, psycopg2.Error):

@@ -10,3 +10,7 @@ os.environ["RUNTIME__DLTHUB_TELEMETRY"] = "false"
 # dlt prints a refused load with Postgres's text, which quotes the refused row: a person's name,
 # phone and e-mail. seamjoin raises its own error without them (sync.SyncFailed).
 os.environ["RUNTIME__LOG_LEVEL"] = "CRITICAL"
+
+# dlt takes the first Ctrl-C during a load for itself and goes on. A stopped sync has to stop: the
+# next one reads again what this one did not finish (sync._loader).
+os.environ["RUNTIME__INTERCEPT_SIGNALS"] = "false"

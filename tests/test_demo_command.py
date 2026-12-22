@@ -39,8 +39,7 @@ TELL_REMOVAL = demo._tell_removal
 
 @pytest.fixture(autouse=True)
 def environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """`main` sets these variables for its process: put back after each test. No Docker."""
-    monkeypatch.setenv("RUNTIME__INTERCEPT_SIGNALS", "true")
+    """`main` sets these for its process: put back after each test. No Docker."""
     for name in ("NO_PROXY", "no_proxy"):
         monkeypatch.setenv(name, "corp.example")
     monkeypatch.setattr(demo, "_tell_removal", lambda _: None)
@@ -420,18 +419,3 @@ def test_ctrl_c_ends_in_one_line_and_leaves_no_connection(prefix: str, server: A
     assert (run.returncode, err) == (130, "seamjoin demo: stopped; run it again at any time\n")
     with demo.own_databases(MAINTENANCE_URL, prefix):  # nothing holds the databases or the lock
         pass
-
-
-def test_ctrl_c_that_dlt_turned_into_a_failed_load_is_still_a_stop(
-    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
-) -> None:
-    def run(_: str) -> None:
-        try:
-            raise KeyboardInterrupt
-        except KeyboardInterrupt:
-            raise demo.sync.SyncFailed("load into raw failed") from None  # as seamjoin.sync does
-
-    monkeypatch.setattr(demo, "local_postgres", lambda *_: "")
-    monkeypatch.setattr(demo, "run", run)
-    assert demo.main() == 130
-    assert capsys.readouterr().err == "seamjoin demo: stopped; run it again at any time\n"

@@ -104,7 +104,9 @@ def build(conn: Any, texts: dict[str, str]) -> bool:
                 "SELECT table_name FROM information_schema.views WHERE table_schema = %s",
                 (schema,),
             )
-            for (name,) in cur.fetchall():
+            # freshness first: an answer reads it before its question's view, and the other way
+            # round the two would wait for each other
+            for (name,) in sorted(cur.fetchall(), key=lambda row: row != ("freshness",)):
                 cur.execute(f'DROP VIEW IF EXISTS {schema}."{name}" CASCADE')
         for schema in SCHEMAS:
             ensure_schema(cur, schema)

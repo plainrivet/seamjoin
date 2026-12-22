@@ -355,7 +355,7 @@ def test_record_exactly_at_the_upper_bound(conn: Any, state: HubSpotState, confi
     assert_in_step(conn, state, run(config, at_ms=SYNC_MS + 3_600_000))
 
 
-def test_interrupted_load_is_finished_before_new_changes(
+def test_a_package_left_by_a_crash_does_not_stand_in_for_new_changes(
     conn: Any, state: HubSpotState, config: Config
 ) -> None:
     import dlt

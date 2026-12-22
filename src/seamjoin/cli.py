@@ -31,7 +31,7 @@ the environment does not already set (or sets empty): a variable set in the envi
 
 Exit codes: 0 done and every check ok; 1 a check not ok, a source or the database cannot be
 reached or refused something (one line), or any other failure (printed as a traceback); 2 configuration or usage error (argparse uses 2 too);
-3 another sync is running.
+3 another sync is running; 130 stopped by Ctrl-C.
 
 A sync stopped by a wrong setting is told by `status` and by every answer until a sync succeeds.
 Only this command tells it when it got no right SEAMJOIN_DB_URL (one in the .env of a folder not
@@ -128,6 +128,9 @@ def main(argv: list[str] | None = None) -> int:
     except ConfigError as e:
         print(f"seamjoin: {e}", file=sys.stderr)
         return 2
+    except KeyboardInterrupt:
+        print("seamjoin: stopped; the next sync reads again what is missing", file=sys.stderr)
+        return 130
     except SyncAlreadyRunning as e:
         print(f"seamjoin: {e}", file=sys.stderr)
         return 3

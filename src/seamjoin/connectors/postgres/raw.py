@@ -34,8 +34,7 @@ RECOVERY = (
     "to read it again from the start, stop syncing, then in seamjoin's database run: DROP TABLE"
     " raw.{raw} CASCADE; DROP TABLE IF EXISTS raw_staging.{raw}; DELETE FROM meta.layers;"
     " DELETE FROM raw._dlt_pipeline_state WHERE pipeline_name = 'seamjoin_{name}';"
-    " DELETE FROM raw._dlt_version WHERE schema_name = 'seamjoin_{name}'; delete the folder seamjoin_{name} in dlt's pipelines folder"
-    " (SEAMJOIN_PIPELINES_DIR, default ~/.dlt/pipelines), and sync (every table of this"
+    " DELETE FROM raw._dlt_version WHERE schema_name = 'seamjoin_{name}', and sync (every table of this"
     " connector is then read again; until that sync succeeds the views over raw.{raw}"
     " are gone). Putting seamjoin.toml back as it was also works"
 )
@@ -110,8 +109,8 @@ def changed(
             last = batch[-1]
             yield batch
         # dlt saves resource state only when the whole extract finishes and ships it in the
-        # same load package; a crash before that keeps the old cursor, and sync.run loads an
-        # interrupted package before extracting again.
+        # same load package; a load that does not finish keeps the
+        # cursor of the last one that did (see sync._loader).
         state["columns"] = signature
         if last is not None:
             state["cursor"] = last[t.changed].isoformat()

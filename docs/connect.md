@@ -185,7 +185,8 @@ name order, and may not use `BEGIN`, `COMMIT` or `ROLLBACK`.
 It prints one line per object, such as `hubspot deals: source 3, raw 3, deleted 0, lost 0, ok`.
 
 Exit codes of `sync`: 0 done, every check ok; 1 a check not ok, or a source or database failed (read the last line);
-2 a wrong setting or file, named in one line; 3 another sync is running.
+2 a wrong setting or file, named in one line; 3 another sync is running; 130 stopped by Ctrl-C. A stopped or killed
+sync needs no repair: the next one reads again what is missing.
 
 Check that no word of the client is left unmapped. The first query shows their words, the second must give 0:
 
@@ -364,7 +365,8 @@ on one machine is the simple case; remote access was not tried.
 
 The file is `claude_desktop_config.json`; on macOS it is in `~/Library/Application Support/Claude/`. Make a backup copy of
 it, then add this block (keep other entries under `mcpServers`) and restart the application. Both paths must be
-absolute. The passwords stay in the folder's `.env`.
+absolute. The server needs one variable, `SEAMJOIN_MCP_DB_URL`: on a computer that does not run the sync, make the
+folder's `.env` with that line only, not a copy with the HubSpot key and the other passwords.
 
 ```json
 { "mcpServers": { "seamjoin": {
@@ -438,8 +440,8 @@ Ambiguous matches usually mean duplicate contacts: the owner merges them in HubS
   unlinking from the deal's page in HubSpot does move it (checked on a live account). Linking from the contact's page,
   through the API or by merging contacts was not checked: if it does not, the link stays old until the deal changes.
 - The HubSpot emulator in the repository is a test tool for the tests and the demo. It cannot be loaded with your data.
-- The copy holds names, phones and e-mails in plain text; after a failed load so does the loader's working folder, until
-  a later sync finishes that load. Removing a column or table from `seamjoin.toml` leaves what
+- The copy holds names, phones and e-mails in plain text. A killed sync may also leave them in the loader's working
+  folder, until the next sync of that source. Removing a column or table from `seamjoin.toml` leaves what
   was already copied.
 - A changed key or column type stops the sync; the error line gives the recovery steps.
 - Answers go to Claude's provider: the fields your questions declare. The MCP role keeps Claude to `business`; it does

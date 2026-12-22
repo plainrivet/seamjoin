@@ -75,8 +75,8 @@ def changed(
             lower = int(state.get("cursor_ms", 0))
         yield from with_table(hub.changed(object_type, lower, upper_ms))
         # dlt saves resource state only when the whole extract finishes and ships it in the
-        # same load package; a crash before that keeps the old cursor, and sync.run loads an
-        # interrupted package before extracting again.
+        # same load package; a load that does not finish keeps the
+        # cursor of the last one that did (see sync._loader).
         state["cursor_ms"] = upper_ms
         state["fields"] = fields
 

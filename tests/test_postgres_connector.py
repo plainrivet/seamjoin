@@ -11,7 +11,6 @@ import itertools
 import json
 import os
 import secrets
-import shutil
 import signal
 import subprocess
 import sys
@@ -24,7 +23,6 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-import dlt
 import psycopg2  # type: ignore[import-untyped]
 import pytest
 from deployment import hubspot_only
@@ -834,13 +832,12 @@ def test_the_state_holds_no_key_of_a_row(conn: Any, src: Any, config: Config) ->
         )
 
     def held() -> str:
-        local = (Path(str(config.pipelines_dir)) / "seamjoin_postgres" / "state.json").read_text()
         remote = [
             json.dumps(decompress_state(state))
             for (state,) in rows(conn, "SELECT state FROM raw._dlt_pipeline_state")
         ]
         assert remote and "cursor" in "".join(remote)  # the state was found and decoded
-        return local + "".join(remote)
+        return "".join(remote)
 
     run(config)
     assert "987654321" not in held()
@@ -923,9 +920,7 @@ def test_the_connection_asks_for_tcp_keepalives(src: Any, monkeypatch: pytest.Mo
 REFUSE_LOAD = "ALTER TABLE raw.postgres_visits ADD CONSTRAINT refuse CHECK (id <= 5)"
 
 
-def test_an_interrupted_load_is_loaded_by_the_next_sync(
-    conn: Any, src: Any, config: Config
-) -> None:
+def test_a_refused_load_is_read_again_by_the_next_sync(conn: Any, src: Any, config: Config) -> None:
     fill(src, 5)
     run(config)
     fill(src, 5, first=6)
@@ -933,14 +928,11 @@ def test_an_interrupted_load_is_loaded_by_the_next_sync(
     with pytest.raises(Exception, match="refuse"):
         run(config, at_ms=LATER_MS)  # extracted and normalised, not loaded
     assert len(raw_rows(conn)) == 5
-    pipeline = dlt.attach("seamjoin_postgres", pipelines_dir=str(config.pipelines_dir))
-    assert pipeline.has_pending_data
-    # still refused: the pending package fails in the sync's loader, before the connector runs.
-    # sync.py records its tables not ok, as it does for the objects of any connector
+    # still refused; sync.py records its tables not ok, as for the objects of any connector
     spy = Spy()
     with pytest.raises(Exception, match="refuse"):
         run(config, spy, at_ms=LATER_MS + 1)
-    assert spy.starts == []
+    assert spy.starts != []  # read again
     assert meta(conn)[-1] == (
         "postgres",
         "visits",
@@ -958,9 +950,6 @@ def test_an_interrupted_load_is_loaded_by_the_next_sync(
     assert all(r.ok for r in runs)
     assert difference(conn, src) == 0
     assert len(raw_rows(conn)) == 10
-    assert not dlt.attach(
-        "seamjoin_postgres", pipelines_dir=str(config.pipelines_dir)
-    ).has_pending_data
 
 
 def forget(conn: Any, config: Config, message: str) -> None:
@@ -971,18 +960,10 @@ def forget(conn: Any, config: Config, message: str) -> None:
         "DELETE FROM meta.layers",
         "DELETE FROM raw._dlt_pipeline_state WHERE pipeline_name = 'seamjoin_postgres'",
         "DELETE FROM raw._dlt_version WHERE schema_name = 'seamjoin_postgres'",
-        "delete the folder seamjoin_postgres in dlt's pipelines folder",
     ):
         assert step in message
         if step.startswith(("DROP", "DELETE")):
             conn.cursor().execute(step)
-    shutil.rmtree(Path(str(config.pipelines_dir)) / "seamjoin_postgres")
-
-
-def pending(config: Config) -> bool:
-    return bool(
-        dlt.attach("seamjoin_postgres", pipelines_dir=str(config.pipelines_dir)).has_pending_data
-    )
 
 
 def test_a_changed_key_stops_before_anything_is_extracted(
@@ -1006,7 +987,7 @@ def test_a_changed_key_stops_before_anything_is_extracted(
     assert (
         "table visits: key code in seamjoin.toml, but raw.postgres_visits is keyed by id" in message
     )
-    assert spy.starts == [] and not pending(config)  # nothing extracted, no package left behind
+    assert spy.starts == []  # nothing extracted
     rows(
         src,
         "UPDATE visits SET client_name = 'edited', changed_at = changed_at + interval '1 hour'"
@@ -1042,7 +1023,7 @@ def test_a_changed_column_type_stops_before_anything_is_extracted(
         in message
     )
     assert "character varying" in message
-    assert spy.starts == [] and not pending(config)
+    assert spy.starts == []
     assert raw_rows(conn, "status")[0] == ("booked",)  # raw is as it was: nothing converted
     src.cursor().execute("ALTER TABLE visits ALTER status TYPE text")  # put back: it works
     assert all(r.ok for r in run(config, at_ms=LATER_MS + 1))

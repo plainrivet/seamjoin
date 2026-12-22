@@ -24,9 +24,8 @@ Not searched: Postgres's own server log, files outside the test's dlt folder, an
 the first sync (no views yet). Limit: notes are not emulated and not synced yet (no note reaches
 raw), so the injection canary is searched for but cannot appear. Deal names are typed by hand and
 are returned in answers by design.
-What stays on disk: a package whose load failed keeps its data, and dlt's trace of the failure
-the refused row, until the next good sync loads and deletes them (tested: a package left between
-normalize and load, in both tests). `meta` keeps the key of a lost row, which is personal data
+What stays on disk: only what a killed sync left, until the next sync of that source deletes it
+(tested: a package left between normalize and load, in both tests). `meta` keeps the key of a lost row, which is personal data
 when a table's key is an e-mail or a phone: here the keys are numbers. A generated client's name
 of 8 characters or fewer is not searched for: it could be part of another word.
 """
@@ -43,6 +42,7 @@ from contextlib import closing
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import dlt
@@ -204,7 +204,7 @@ def test_no_canary_leaves_through_logs_errors_audit_or_answers(
     upper = int((NOW + timedelta(minutes=5)).timestamp() * 1000) - sync.SEARCH_LAG_MS
     left.extract(resources(HubSpot(config, search_interval_s=0), upper))  # every contact
     left.normalize()
-    assert sync.main() == 0  # loads that package, then syncs: through the command line
+    assert sync.main() == 0  # through the command line
     sync_at(config, hours=1)  # success again: nothing changed
     for broken in (  # failures: wrong token, database down, wrong password
         demo_config(config.db_url, "pat-wrong", base, str(config.pipelines_dir)),
@@ -344,6 +344,39 @@ def test_a_person_deleted_at_the_source_is_nowhere_after_the_next_sync(
     assert [line[:60] for line in kept.splitlines() if "9c1e" in line.lower()] == []
 
 
+def test_a_failed_sync_leaves_no_row_on_disk_and_the_next_removes_what_a_killed_one_left(
+    ready: tuple[Config, Path, HubSpotState], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, tmp, _ = ready
+    monkeypatch.setenv("DATA_WRITER__BUFFER_MAX_ITEMS", "1")  # as a large table: written at once
+    emails = [c.email for c in COMPANY.contacts if c.email]
+    seen: list[str] = []
+    with monkeypatch.context() as patched:
+        real = HubSpot.changed
+
+        def breaks(self: HubSpot, object_type: str, *bounds: Any) -> Iterator[Any]:
+            yield from real(self, object_type, *bounds)
+            raise SyncError("the source went away")
+
+        remove = sync.shutil.rmtree
+
+        def look_first(folder: Path) -> None:
+            seen.extend(written(folder))
+            remove(folder)
+
+        patched.setattr(HubSpot, "changed", breaks)
+        patched.setattr(sync, "shutil", SimpleNamespace(rmtree=look_first))
+        with pytest.raises(Exception, match="the source went away"):
+            sync_at(config)
+    assert [e for e in emails if e in "".join(seen)]  # the read had begun to write
+    assert not written(tmp)
+    left = Path(str(config.pipelines_dir)) / "seamjoin_hubspot/load/normalized"
+    left.mkdir(parents=True)
+    (left / "half").write_text(emails[0])
+    sync_at(config, hours=1)
+    assert not written(tmp)
+
+
 @pytest.mark.parametrize("refused_load", [False, True], ids=["", "with_a_refused_load"])
 def test_no_booking_canary_leaves_through_logs_errors_audit_or_answers(
     refused_load: bool,
@@ -430,15 +463,15 @@ def test_no_booking_canary_leaves_through_logs_errors_audit_or_answers(
                 f"ALTER TABLE raw.postgres_visits ADD CONSTRAINT refuse CHECK (id < {ID0 + 3})"
             )
         fails(config, 1)
-        fails(config, 1)  # the pending package fails first, before anything is read
+        fails(config, 1)  # the same rows, read again
         assert (  # what was refused and where, without the row
             "SyncFailed: load into raw failed: CheckViolation, code 23514, table postgres_visits,"
-            " constraint refuse; the next sync tries the same data again" in seen[-1]
+            " constraint refuse; the next sync reads the same data again" in seen[-1]
         )
         with admin.cursor() as cur:
             cur.execute("ALTER TABLE raw.postgres_visits DROP CONSTRAINT refuse")
         admin.close()
-    assert sync.main() == 0  # (loads that package, then) syncs: through the command line
+    assert sync.main() == 0  # through the command line
     sync_at(config, hours=2)  # nothing changed
 
     fails(broken(SEAMJOIN_BOOKINGS_URL=bookings_url(login, "wrong-" + BOOKINGS_PW, database)), 2)
@@ -577,7 +610,7 @@ def test_a_failure_before_the_load_names_its_type_only() -> None:
             raise PipelineStepFailed(self, "normalize", "1", ValueError(VISIT_EMAIL))  # type: ignore[arg-type]
 
     with pytest.raises(sync.SyncFailed) as caught:
-        sync._load(Pipeline())
+        sync._dlt(Pipeline().run)
     assert VISIT_EMAIL not in chain(caught.value)
     assert "normalize into raw failed: " in str(caught.value)
 

@@ -137,10 +137,10 @@ def assert_good(
 # After which call of what a sync is stopped; has raw changed by then; is the source's part over.
 STEPS: dict[str, tuple[Any, str, int, bool, bool]] = {
     "the start is marked": (sync, "_mark", 1, False, False),
-    "the changes are loaded": (sync, "_load", 1, True, False),
+    "the changes are loaded": (sync, "_dlt", 1, True, False),
     "the copy is checked": (hubspot, "reconcile", 1, True, False),
     "the deals to link are listed": (hubspot, "deals_to_link", 1, True, False),
-    "the links are loaded": (sync, "_load", 2, True, False),
+    "the links are loaded": (sync, "_dlt", 2, True, False),
     "the old links are dropped": (hubspot, "drop_orphan_links", 1, True, False),
     "the source's result is written": (sync, "record", 1, True, True),
     "the views are built": (layers, "build", 1, True, True),
@@ -238,12 +238,121 @@ def test_a_killed_sync_warns_until_the_next_good_one(
     assert (warning, as_of) == (UNFINISHED, NOW)
     assert touched in stale() - ids  # its new version is in the copy
     assert status() == 1
-    for _ in range(100):  # Postgres frees the dead process's lock when it sees its socket closed
+    lock_freed()
+    run(config, SYNC_AT + 2 * HOUR)
+    assert_good(NOW + 2 * HOUR, capsys, frozenset({touched, deleted}))
+
+
+def lock_freed() -> None:
+    """Postgres frees a dead process's lock when it sees its socket closed."""
+    for _ in range(100):
         if not rows(SYNC_URL, "SELECT 1 FROM pg_locks WHERE relation = %s::regclass", sync.LOCK):
             break
         time.sleep(0.05)
+
+
+INTERRUPTED = """if True:
+    import os, signal, sys
+    signal.signal(signal.SIGINT, signal.default_int_handler)  # a background job may ignore it
+    from dlt.common.storages import LoadStorage
+    from dlt.common.storages.load_package import PackageStorage
+    from seamjoin import cli, layers
+    from seamjoin.connectors.hubspot import HubSpot
+    where, name, sig, start = {
+        "Ctrl-C while reading": (HubSpot, "changed", signal.SIGINT, ""),
+        "Ctrl-C while loading": (PackageStorage, "start_job", signal.SIGINT, ""),
+        "Ctrl-C at the end of a load": (LoadStorage, "complete_load_package", signal.SIGINT, ""),
+        # its row is in Postgres; dlt has not noted that yet, and would insert it again
+        "killed after an insert": (PackageStorage, "save_pending_transition", signal.SIGKILL,
+                                   "_dlt_pipeline_state"),
+    }[sys.argv[1]]
+    real = getattr(where, name)
+    def interrupted(self, *args, **more):
+        global sig
+        if sig and str([*args, ""][1]).startswith(start):
+            sig, now = None, sig
+            os.kill(os.getpid(), now)
+        return real(self, *args, **more)
+    setattr(where, name, interrupted)
+    layers.build = lambda *_: print("went on")
+    sys.exit(cli.main(["sync"]))
+"""
+SAID = "seamjoin: stopped; the next sync reads again what is missing\n"
+
+
+@pytest.mark.parametrize(
+    ("moment", "ended"),
+    [
+        ("Ctrl-C while reading", (130, "", SAID)),
+        ("Ctrl-C while loading", (130, "", SAID)),
+        ("Ctrl-C at the end of a load", (130, "", SAID)),
+        ("killed after an insert", (-signal.SIGKILL, "", "")),
+    ],
+)
+def test_an_interrupted_sync_stops_and_the_next_one_reads_what_is_missing(
+    config: Config,
+    state: HubSpotState,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    moment: str,
+    ended: tuple[int, str, str],
+) -> None:
+    run(config)
+    touched, deleted, _ = change(state)
+    env = {k: v for k, v in os.environ.items() if not k.startswith("SEAMJOIN_")} | {
+        "SEAMJOIN_DEPLOYMENT": str(hubspot_only()),
+        "SEAMJOIN_DB_URL": SYNC_URL,
+        "SEAMJOIN_HUBSPOT_TOKEN": TOKEN,
+        "SEAMJOIN_HUBSPOT_BASE_URL": config.env["SEAMJOIN_HUBSPOT_BASE_URL"],
+        "SEAMJOIN_PIPELINES_DIR": str(config.pipelines_dir),
+    }
+    done = subprocess.run(
+        [sys.executable, "-c", INTERRUPTED, moment], env=env,
+        check=False, capture_output=True, text=True, timeout=60,
+    )  # fmt: skip
+    assert (done.returncode, done.stdout, done.stderr) == ended
+    lock_freed()
+    assert answer()[0] == UNFINISHED
+
+    def second_read(*_: Any) -> None:
+        pytest.fail("the check had to find what the cursor had passed")
+
+    monkeypatch.setattr(hubspot, "reread", second_read)
     run(config, SYNC_AT + 2 * HOUR)
     assert_good(NOW + 2 * HOUR, capsys, frozenset({touched, deleted}))
+
+
+def test_a_rebuild_and_an_answer_do_not_wait_for_each_other(config: Config) -> None:
+    run(config)
+    question = "SELECT count(*) FROM business.open_deals"
+    with closing(psycopg2.connect(MCP_URL)) as reader, reader.cursor() as cur:
+        cur.execute("SELECT count(*) FROM business.freshness")  # an answer reads this first
+        failed: list[BaseException] = []
+
+        def rebuild() -> None:
+            try:
+                with closing(psycopg2.connect(SYNC_URL)) as conn:
+                    layers.build(conn, layers.sql_texts(config) | {"one more": "SELECT 1"})
+                    conn.rollback()
+            except BaseException as e:  # noqa: BLE001 - told by the assertion
+                failed.append(e)
+
+        thread = threading.Thread(target=rebuild)
+        thread.start()
+        for _ in range(200):  # until the rebuild waits for the answer
+            if rows(
+                SYNC_URL,
+                "SELECT 1 FROM pg_locks l JOIN pg_database d ON d.oid = l.database"
+                " WHERE NOT l.granted AND d.datname = current_database()",
+            ):
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail("the rebuild never waited")
+        cur.execute(question)
+        reader.rollback()
+    thread.join(60)
+    assert not thread.is_alive() and not failed
 
 
 def test_a_tool_answers_in_time_at_every_wait_for_hubspot(
