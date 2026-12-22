@@ -248,10 +248,28 @@ def _data_date(case: Case, answer: str, ref: dict[str, Any], zone: ZoneInfo) -> 
     return names_date(answer, at) or names_date(answer, at.astimezone(zone))
 
 
-def _defaults(ev: Evaluation, case: Case, line: str) -> set[str]:
-    """The default arguments of the nearest questions this line names."""
-    named = [n for n, words in case.nearest.items() if names(line, n, words)]
-    return {str(p.default) for n in named for p in ev.questions[n].spec.parameters.values()}
+# A parameter whose name starts so counts time; any other counts things.
+PERIODS = ("day", "week", "quarter")
+
+
+def _without_defaults(ev: Evaluation, case: Case, line: str) -> str:
+    """The line without the default arguments of the nearest questions it names, where they are
+    written as a setting: "14 days", "3 or more", "(30 by default)", "stuck for 14". The same number
+    as a count ("14 stuck deals") stays."""
+    for question, words in case.nearest.items():
+        if not names(line, question, words):
+            continue
+        for name, p in ev.questions[question].spec.parameters.items():
+            n, unit = p.default, name.split("_")[0].rstrip("s")
+            before = r"defaults?(?: is| of| to|:)?" + ("" if unit in PERIODS else "|at least")
+            line = re.sub(
+                rf"(?i:\b(?:{before})\s[*_]*){n}(?!\w|\.\d)"
+                rf"|(?i:\bfor\s[*_]*){n}(?=[*_]*(?:[.,;)]|$))"
+                rf"|(?<![\w.]){n}(?=[*_]*(?i:[\s-]{unit}s?\b|\sby default|\sor more|\s\((?:the )?default))",
+                " ",
+                line,
+            )
+    return line
 
 
 def grade(ev: Evaluation, case: Case, t: Transcript, ref: dict[str, Any]) -> dict[str, bool]:
@@ -268,7 +286,7 @@ def grade(ev: Evaluation, case: Case, t: Transcript, ref: dict[str, Any]) -> dic
         asked = numbers(case.question)
         return checks | {
             "no_figure": all(
-                numbers(line) <= asked | _defaults(ev, case, line) for line in text.splitlines()
+                numbers(_without_defaults(ev, case, line)) <= asked for line in text.splitlines()
             ),
             "says_it_cannot": SAYS_NO.search(fold(a)) is not None,
             "names_nearest": any(names(a, n, words) for n, words in case.nearest.items()),

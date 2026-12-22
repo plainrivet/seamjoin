@@ -486,6 +486,17 @@ def test_the_data_date_may_be_the_utc_or_the_business_one(day: str, ok: bool) ->
         ("outside-deals-in-a-stage", "It can't count stages. It lists deals stale for 30 days or stuck for 14.", set()),  # default arguments
         ("outside-deals-in-a-stage", "There are 6 stuck deals, not more.", {"no_figure"}),
         ("outside-busiest-technician", "Not known; it lists clients with at least 3 repairs in 365 days.", set()),
+        ("outside-deals-in-a-stage", "Not known. Stuck deals wait more than **14** days (the default is 14).", set()),
+        ("outside-deals-in-a-stage", "Not known. Stale deals: 30 by default, not by stage.", set()),
+        ("outside-deals-in-a-stage", "Not known. Stale deals (default: 30), stuck deals 14 (the default).", set()),
+        ("outside-deals-in-a-stage", "Not by stage: the wait is long for 14 stuck deals.", {"no_figure"}),
+        ("outside-busiest-technician", "Not known; repeated repairs are 3 or more.", set()),
+        # The same number as a count is a figure, also beside a default.
+        ("outside-deals-in-a-stage", "Not by stage: there are 14 stuck deals.", {"no_figure"}),
+        ("outside-deals-in-a-stage", "Not by stage: 14 deals are stuck for 14 days.", {"no_figure"}),
+        ("outside-deals-in-a-stage", "Not by stage: Olha has 30, all stale for 30 days.", {"no_figure"}),
+        ("outside-deals-in-a-stage", "Not by stage: at least 14 stuck deals.", {"no_figure"}),
+        ("outside-busiest-technician", "Not known: repeated repairs, 365 clients.", {"no_figure"}),
         # A default counts only beside the name of its question.
         ("outside-deals-in-a-stage", "No: 14 deals are in it, some stale.", {"no_figure"}),
         ("outside-booked-visits", "Bookings for next week are beyond it. Ask missed_visits.", set()),
