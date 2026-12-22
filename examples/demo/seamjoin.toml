@@ -7,6 +7,10 @@
 # The business time zone: the server counts days on this zone's clock (daylight saving included).
 timezone = "Europe/Kyiv"
 
+# Optional: every answer and `status` warn when the data is older than this many hours. Set it to a few
+# times the interval of your scheduled sync; without it nothing tells that syncs stopped running.
+# stale_after_hours = 24
+
 [hubspot]
 token_env = "SEAMJOIN_HUBSPOT_TOKEN"
 

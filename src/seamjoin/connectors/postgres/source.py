@@ -30,6 +30,7 @@ from typing import Any
 import psycopg2  # type: ignore[import-untyped]
 from psycopg2 import sql
 
+from seamjoin.config import SyncError
 from seamjoin.connectors.postgres.settings import Table
 from seamjoin.pgerrors import reason
 
@@ -74,11 +75,6 @@ SELECT a.attname, format_type(a.atttypid, NULL), a.attnotnull,
 FROM pg_attribute a
 WHERE a.attrelid = to_regclass(%s) AND a.attnum > 0 AND NOT a.attisdropped
 """
-
-
-class SyncError(Exception):
-    """The source is not as seamjoin.toml says, or answered in a way the sync cannot trust; the
-    message names the table and, where there is one, the column."""
 
 
 class Source:

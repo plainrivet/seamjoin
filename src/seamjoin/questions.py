@@ -55,7 +55,7 @@ from pydantic import (
     model_validator,
 )
 
-from seamjoin.config import ConfigError
+from seamjoin.config import ConfigError, read_text
 from seamjoin.connectors import configured
 
 DIR, MARKER, AS_OF = "questions", "-- answer", "as_of"
@@ -188,8 +188,8 @@ def load(deployment: Path, settings: dict[str, Any]) -> list[Question]:
 
 
 def fingerprint(deployment: Path, settings: dict[str, Any]) -> str:
-    """One hash of all that decides the views and the answers: seamjoin's own SQL, seamjoin.toml
-    as read, translate/*.sql and the question files. The sync leaves it in business.freshness with
+    """One hash of the files that decide the views and the answers: seamjoin's own .sql files
+    (not the SQL written in its Python), seamjoin.toml as read, translate/*.sql and the question files. The sync leaves it in business.freshness with
     the views it builds; the server compares it with that of the files it started with."""
     found = hashlib.sha256(json.dumps(settings, sort_keys=True, default=str).encode())
     for folder, names in (
@@ -199,7 +199,7 @@ def fingerprint(deployment: Path, settings: dict[str, Any]) -> str:
         (deployment / DIR, "*.toml"),
     ):
         for path in sorted(folder.glob(names)):
-            found.update(f"\0{path.name}\0".encode() + path.read_bytes())
+            found.update(f"\0{path.name}\0{read_text(path)}".encode())
     return found.hexdigest()
 
 
@@ -215,7 +215,7 @@ def _question(folder: Path, name: str, objects: set[tuple[str, str]]) -> Questio
         raise ConfigError(f"{here}.toml: the name {DESCRIBE} is the tool that lists the questions")
     try:
         spec = Spec.model_validate(
-            tomllib.loads(toml_path.read_text()), context={"objects": objects}
+            tomllib.loads(read_text(toml_path)), context={"objects": objects}
         )
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"{here}.toml: {e}") from None
@@ -224,7 +224,7 @@ def _question(folder: Path, name: str, objects: set[tuple[str, str]]) -> Questio
         where = ".".join(str(p) for p in first["loc"])
         message = first["msg"].removeprefix("Value error, ")
         raise ConfigError(f"{here}.toml: {where + ': ' if where else ''}{message}") from None
-    lines = sql_path.read_text().splitlines()
+    lines = read_text(sql_path).splitlines()
     marks = [i for i, line in enumerate(lines) if line.strip() == MARKER]
     if len(marks) != 1:
         raise ConfigError(f"{here}.sql: needs exactly one line {MARKER!r} (found {len(marks)})")

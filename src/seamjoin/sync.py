@@ -16,7 +16,7 @@ import psycopg2  # type: ignore[import-untyped]  # no stubs: not downloading typ
 from dlt.pipeline.exceptions import PipelineStepFailed
 
 from seamjoin import layers
-from seamjoin.config import Config, ConfigError, add_env_file, load
+from seamjoin.config import Config, ConfigError, SyncError, add_env_file, load
 from seamjoin.connectors import configured
 from seamjoin.meta import OWN, REFUSED, STARTED, VIEWS, Run, ensure_table, record
 from seamjoin.pgerrors import reason
@@ -30,7 +30,7 @@ SEARCH_LAG_MS = 5 * 60 * 1000
 LOCK = "meta.sync_lock"  # an empty table: its lock marks a running sync
 
 
-class SyncFailed(Exception):
+class SyncFailed(SyncError):
     """Postgres refused something. Says what and where, never quoting a row: Postgres's own text
     may hold a person's name, phone and e-mail."""
 

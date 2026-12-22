@@ -1,4 +1,5 @@
 import os
+import shutil
 import subprocess
 import sys
 from dataclasses import replace
@@ -8,7 +9,7 @@ import pytest
 from deployment import DEMO, hubspot_only
 
 from seamjoin import cli
-from seamjoin.config import NO_FOLDER, Config, ConfigError, add_env_file, load, named
+from seamjoin.config import NO_FOLDER, Config, ConfigError, add_env_file, load, named, read_settings
 from seamjoin.connectors import hubspot
 from seamjoin.connectors.hubspot import HubSpot
 from seamjoin.connectors.hubspot.api import HUBSPOT_API
@@ -217,4 +218,43 @@ def test_the_command_says_when_the_database_cannot_be_reached(
     assert cli.main([command]) == 1
     assert capsys.readouterr().err == (
         "seamjoin: the database cannot be reached (OperationalError)\n"
+    )
+
+
+@pytest.mark.parametrize("value", ["0", "8761", '"24"', "1.5", "true"])
+def test_stale_after_hours_is_a_whole_number_of_hours(tmp_path: Path, value: str) -> None:
+    (tmp_path / "seamjoin.toml").write_text(f'timezone = "UTC"\nstale_after_hours = {value}\n')
+    with pytest.raises(ConfigError, match="must be a whole number of hours"):
+        read_settings(tmp_path)
+
+
+def test_stale_after_hours_in_a_table_is_refused_not_ignored(tmp_path: Path) -> None:
+    toml = 'timezone = "UTC"\n[hubspot]\ntoken_env = "T"\nstale_after_hours = 24\n'
+    (tmp_path / "seamjoin.toml").write_text(toml)
+    with pytest.raises(ConfigError, match=r"before the first \[table\]"):
+        read_settings(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [".env", "seamjoin.toml", "translate/visits.sql"]
+    + [f"questions/stale_deals{suffix}" for suffix in (".sql", ".toml")],
+)
+def test_a_file_not_in_utf_8_is_named_in_one_line(
+    name: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    folder = tmp_path / "folder"
+    shutil.copytree(DEMO, folder, ignore=shutil.ignore_patterns(".env"))
+    (folder / name).write_bytes("# звіт".encode("cp1251"))
+    monkeypatch.setenv("SEAMJOIN_DEPLOYMENT", str(folder))
+    monkeypatch.setenv("SEAMJOIN_MCP_DB_URL", "postgresql://nobody@127.0.0.1:1/x")
+    with pytest.raises(SystemExit) as stopped:
+        cli.main(["serve"])
+    assert stopped.value.code == 2
+    assert (
+        capsys.readouterr().err
+        == f"seamjoin: {folder / name} is not UTF-8 text: save it as UTF-8\n"
     )

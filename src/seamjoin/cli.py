@@ -3,12 +3,23 @@
 import argparse
 import os
 import sys
+from collections.abc import Iterator
 from contextlib import closing
+from datetime import UTC, datetime
 from typing import Any
 
 import psycopg2  # type: ignore[import-untyped]
 
-from seamjoin.config import FOLDER, Config, ConfigError, add_env_file, load
+from seamjoin import layers
+from seamjoin.config import (
+    FOLDER,
+    Config,
+    ConfigError,
+    SyncError,
+    add_env_file,
+    load,
+    stale_after,
+)
 from seamjoin.connectors import configured
 from seamjoin.meta import LATEST, OWN, REFUSED, STARTED, VIEWS
 from seamjoin.sync import SyncAlreadyRunning
@@ -18,8 +29,8 @@ The deployment folder holds seamjoin.toml, translate/*.sql, questions/ and a .en
 .gitignore excludes. Give it with --deployment or {FOLDER}. Variables in <folder>/.env are used only when
 the environment does not already set (or sets empty): a variable set in the environment wins.
 
-Exit codes: 0 done and every check ok; 1 a check not ok, the database cannot be reached, or any
-other failure (printed as a traceback); 2 configuration or usage error (argparse uses 2 too);
+Exit codes: 0 done and every check ok; 1 a check not ok, a source or the database cannot be
+reached or refused something (one line), or any other failure (printed as a traceback); 2 configuration or usage error (argparse uses 2 too);
 3 another sync is running.
 
 A sync stopped by a wrong setting is told by `status` and by every answer until a sync succeeds.
@@ -34,9 +45,12 @@ REFUSAL = (
 
 def status(config: Config) -> int:
     """Per source and object the folder names: data as of the last finished check and the latest
-    sync's outcome; the same outcome for the views; then the latest sync refused because another was
-    running. 0 when every latest outcome is ok, 1 otherwise (also while a sync runs) or when none
-    has run. Reads meta, not business.freshness, which the first good sync builds."""
+    sync's outcome, or that it was never synced; the same outcome for the views, and whether the
+    folder's files changed since they were built; then the latest sync refused because another was
+    running. 0 when every latest outcome is ok, the views are those of the files and no data is
+    older than stale_after_hours; 1 otherwise (also while a sync runs) or when none has run. A wrong
+    file is a ConfigError, after the rest is printed. Reads meta, not business.freshness, which the
+    first good sync builds."""
     named = {(c.NAME, o) for c in configured(config.settings) for o in c.objects(config.settings)}
     with closing(psycopg2.connect(config.db_url, connect_timeout=5)) as conn, conn.cursor() as cur:
         cur.execute("SELECT to_regclass('meta.sync_runs') IS NOT NULL")
@@ -47,6 +61,29 @@ def status(config: Config) -> int:
         latest: list[Any] = [r for r in cur.fetchall() if r[:2] in named | {(OWN, VIEWS)}]
         cur.execute(REFUSAL)
         refused = cur.fetchone()
+        never = sorted(named - {r[:2] for r in latest})
+        good = bool(latest) and all(row[4] for row in latest) and not never
+        running = any(row[7] == STARTED for row in latest)
+        limit, now = stale_after(config.settings), datetime.now(UTC)
+        for row in _lines(latest):
+            print(row)
+        for source, obj in never:
+            print(f"{source} {obj}: never synced")
+        for source, obj, as_of, *_ in latest:
+            if limit and as_of and (source, obj) != (OWN, VIEWS) and now - as_of > limit:
+                print(
+                    f"{source} {obj}: older than stale_after_hours: check that the sync still runs"
+                )
+                good = False
+        if refused:
+            print(f"Latest refused sync (another was running): {refused[0]}")
+        if not running and not layers.built(cur, config):
+            print("settings, views and questions: not those of the folder's files: run the sync")
+            good = False
+    return 0 if good else 1
+
+
+def _lines(latest: list[Any]) -> Iterator[str]:
     for source, obj, as_of, finished, ok, lost, empty, error in latest:
         outcome = (
             "ok"
@@ -64,10 +101,7 @@ def status(config: Config) -> int:
             if (source, obj) == (OWN, VIEWS)
             else f"{source} {obj}: data as of {as_of or 'never'};"
         )
-        print(f"{what} latest sync {finished}: {outcome}")
-    if refused:
-        print(f"Latest refused sync (another was running): {refused[0]}")
-    return 0 if latest and all(row[4] for row in latest) else 1
+        yield f"{what} latest sync {finished}: {outcome}"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -99,6 +133,14 @@ def main(argv: list[str] | None = None) -> int:
         return 3
     except psycopg2.OperationalError as e:  # the class only: the text names the host and user
         print(f"seamjoin: the database cannot be reached ({type(e).__name__})", file=sys.stderr)
+        return 1
+    except Exception as e:  # dlt wraps what a source raises while it is read
+        cause: BaseException | None = e
+        while cause and not isinstance(cause, SyncError):
+            cause = cause.__cause__
+        if not cause:
+            raise
+        print(f"seamjoin: the sync failed: {cause}", file=sys.stderr)
         return 1
 
 

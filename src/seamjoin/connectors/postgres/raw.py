@@ -12,8 +12,9 @@ from typing import Any
 import dlt
 from dlt.sources import DltResource
 
+from seamjoin.config import SyncError
 from seamjoin.connectors.postgres.settings import NAME, Table
-from seamjoin.connectors.postgres.source import Source, SyncError
+from seamjoin.connectors.postgres.source import Source
 
 # dlt's type -> what Postgres reports for the column dlt creates
 RAW_TYPES = {

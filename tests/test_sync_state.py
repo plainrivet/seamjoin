@@ -21,6 +21,7 @@ from typing import Any
 
 import psycopg2  # type: ignore[import-untyped]
 import pytest
+import requests
 from deployment import DEMO, hubspot_only
 from mcp import Client
 from test_layers import (
@@ -45,7 +46,7 @@ from test_question_engine import call as ask
 from testdb import HELD
 
 from seamjoin import cli, layers, questions, sync
-from seamjoin.config import Config, ConfigError, read_settings
+from seamjoin.config import Config, ConfigError, SyncError, read_settings
 from seamjoin.connectors import hubspot
 from seamjoin.connectors.hubspot import HubSpot
 from seamjoin.demo.company import OPEN_STAGES
@@ -73,6 +74,10 @@ DIFFERENT = (
     "deployment's files or seamjoin changed and no good sync followed, or one did and the server "
     "was not restarted, or another folder was synced into this database. This answer may not fit "
     "its description. Run the sync, then restart the server."
+)
+OLD = (
+    "The data is more than {} hours old, the limit set for this deployment: later changes may be "
+    "missing. Check that the sync still runs."
 )
 FAILED = (
     "The last sync failed ({}). Changes after the data time may be missing or only partly in the "
@@ -117,8 +122,8 @@ def answer() -> tuple[str | None, datetime, set[str]]:
     return a["warning"], datetime.fromisoformat(a["data_as_of"]), ids
 
 
-def status() -> int:
-    folder = hubspot_only()  # every folder here names the same sources
+def status(folder: Path | None = None) -> int:
+    folder = folder or hubspot_only()
     return cli.status(Config(SYNC_URL, folder, read_settings(folder), {}))
 
 
@@ -352,7 +357,7 @@ def test_views_that_could_not_be_built_or_checked_are_told_until_they_are(
         assert (a["warning"], a["things"]) == (STOPPED.format("ConfigError"), before)
         # the data itself is of this sync
         assert datetime.fromisoformat(a["data_as_of"]) == NOW + n * HOUR
-        assert status() == 1
+        assert status(folder) == 1
         assert "settings, views and questions: latest sync " in (out := capsys.readouterr().out)
         assert out.splitlines()[2].endswith(": failed (ConfigError)")
     (folder / "questions" / "mine.sql").write_text(
@@ -360,7 +365,137 @@ def test_views_that_could_not_be_built_or_checked_are_told_until_they_are(
     )
     run(mine, SYNC_AT + 3 * HOUR)
     assert asked(target, "mine")["warning"] is None
+    assert status(folder) == 0
+
+
+def test_data_older_than_the_folders_limit_is_told(
+    config: Config, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run(config)
+    age = (datetime.now(NOW.tzinfo) - NOW) // HOUR  # whole hours since the data time
+    toml = (hubspot_only() / "seamjoin.toml").read_text()
+    for limit, old in ((age, True), (age + 2, False), (None, False)):
+        folder = tmp_path / str(limit)
+        shutil.copytree(hubspot_only(), folder)
+        line = f"stale_after_hours = {limit}\n" if limit else ""
+        (folder / "seamjoin.toml").write_text(line + toml)
+        run(replace(config, deployment=folder, settings=read_settings(folder)))
+        server = build_server(folder)
+        told = OLD.format(limit) if old else None
+        assert asked(server, "stale_deals")["warning"] == told
+        assert {s["warning"] for s in asked(server, "describe")["sources"]} == {told}
+        capsys.readouterr()
+        assert status(folder) == (1 if old else 0)
+        assert capsys.readouterr().out.count("older than stale_after_hours") == (2 if old else 0)
+
+
+def test_old_data_is_told_beside_a_failed_sync(
+    config: Config, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "folder"
+    shutil.copytree(hubspot_only(), folder)
+    toml = (folder / "seamjoin.toml").read_text()
+    (folder / "seamjoin.toml").write_text("stale_after_hours = 1\n" + toml)
+    mine = replace(config, deployment=folder, settings=read_settings(folder))
+    run(mine)
+
+    def broken(*_: Any) -> None:
+        raise RuntimeError("source unreachable")
+
+    monkeypatch.setattr(hubspot, "resources", broken)
+    with pytest.raises(RuntimeError):
+        run(mine, SYNC_AT + HOUR)
+    told = asked(build_server(folder), "stale_deals")["warning"]
+    assert told == f"{FAILED.format('RuntimeError')} {OLD.format(1)}"
+
+
+def test_status_tells_what_the_folder_names_and_the_copy_lacks(
+    config: Config, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    run(config)
     assert status() == 0
+    capsys.readouterr()
+    both = tmp_path / "both"
+    shutil.copytree(DEMO, both, ignore=shutil.ignore_patterns(".env"))
+    assert status(both) == 1
+    out = capsys.readouterr().out
+    assert "postgres visits: never synced\n" in out
+    assert "not those of the folder's files: run the sync" in out
+    assert out.count("never synced") == 1
+    edited = tmp_path / "edited"
+    shutil.copytree(hubspot_only(), edited)
+    assert status(edited) == 0
+    question = edited / "questions" / "stale_deals.sql"
+    question.write_text(question.read_text() + "\n-- a line")
+    assert status(edited) == 1
+    assert "not those of the folder's files" in capsys.readouterr().out
+    question.write_bytes("-- звіт".encode("cp1251"))
+    with pytest.raises(ConfigError, match="stale_deals.sql is not UTF-8"):
+        status(edited)
+
+
+def test_status_does_not_send_to_a_second_sync_while_one_runs(
+    config: Config, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    def stopping(*_: Any) -> None:
+        raise Stop
+
+    monkeypatch.setattr(hubspot, "resources", stopping)
+    with pytest.raises(Stop):
+        run(config)
+    capsys.readouterr()
+    assert status() == 1
+    out = capsys.readouterr().out
+    assert "started, not finished" in out and "run the sync" not in out
+
+
+@pytest.mark.parametrize("wrong", ["the token", "a right", "a page", "no server", "HTTP 500"])
+def test_a_source_that_refuses_is_one_line_without_the_token(
+    config: Config,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    wrong: str,
+) -> None:
+    for name, value in config.env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.setenv("SEAMJOIN_DB_URL", config.db_url)
+    monkeypatch.setenv("SEAMJOIN_DEPLOYMENT", str(config.deployment))
+    # one attempt: the waits between them are the client's own
+    monkeypatch.setattr(HubSpot.__init__, "__kwdefaults__", HubSpot.__init__.__kwdefaults__ | {"max_attempts": 1})  # fmt: skip
+    if wrong == "the token":
+        monkeypatch.setenv("SEAMJOIN_HUBSPOT_TOKEN", "canary-token")
+        told = (
+            "HubSpot refused the token (HTTP 401): it is wrong, expired, or lacks the right to"
+            " read /crm/properties/2026-09/contacts"
+        )
+    elif wrong == "no server":
+        monkeypatch.setenv("SEAMJOIN_HUBSPOT_BASE_URL", "http://127.0.0.1:1")
+        told = "HubSpot gave no answer to /crm/properties/2026-09/contacts (ConnectionError): sync again later"
+    elif wrong in ("a right", "HTTP 500"):
+        status = 403 if wrong == "a right" else 500
+        send = requests.Session.send
+
+        def answered(*args: Any, **kwargs: Any) -> Any:
+            resp = send(*args, **kwargs)
+            resp.status_code = status
+            return resp
+
+        monkeypatch.setattr(requests.Session, "send", answered)
+        told = (
+            "HubSpot refused the token (HTTP 403): it is wrong, expired, or lacks the right to read"
+            " /crm/properties/2026-09/contacts"
+            if status == 403
+            else "HubSpot gave no answer to /crm/properties/2026-09/contacts (HTTP 500): sync again later"
+        )
+    else:  # raised while dlt reads the source, which wraps it
+
+        def broken(*_: Any, **__: Any) -> Any:
+            raise SyncError("HubSpot contacts: a strange page")
+
+        monkeypatch.setattr(HubSpot, "_search", broken)
+        told = "HubSpot contacts: a strange page"
+    assert cli.main(["sync"]) == 1
+    assert capsys.readouterr().err.splitlines()[-1] == f"seamjoin: the sync failed: {told}"
 
 
 def test_views_follow_the_folder_although_a_source_failed(
@@ -446,6 +581,9 @@ def test_any_file_that_decides_an_answer_changes_the_fingerprint(
         path.write_text(text.replace(old, new, 1))
         assert now(folder) not in seen, path
         seen.add(now(folder))
+    # translate files are built by name: another name is another order
+    (folder / "translate" / "visits.sql").rename(folder / "translate" / "a.sql")
+    assert now(folder) not in seen
 
 
 @pytest.mark.parametrize("wrong", ["a missing token", "seamjoin.toml", ".env"])

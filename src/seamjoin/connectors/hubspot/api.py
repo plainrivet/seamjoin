@@ -32,8 +32,9 @@ from datetime import datetime
 from typing import Any
 
 from dlt.sources.helpers.requests import Client
+from requests import RequestException
 
-from seamjoin.config import Config, ConfigError
+from seamjoin.config import Config, ConfigError, SyncError
 
 API_VERSION = "2026-09"
 SEARCH_PAGE = 200
@@ -52,10 +53,6 @@ CORE_FIELDS = {
 }
 TYPES = ("text", "time")  # a field's type in seamjoin.toml
 GROUP_NAME = re.compile(r"[a-z]+(_[a-z]+)*")  # a group's name in [hubspot.stage_groups]
-
-
-class SyncError(Exception):
-    """The source answered in a way the sync cannot trust; the message says what and where."""
 
 
 def epoch_ms(iso: str) -> int:
@@ -100,8 +97,24 @@ class HubSpot:
                 )
 
     def _get(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
-        resp = self.http.get(f"{self.base}{path}", params=params)
-        return dict(resp.json())
+        return dict(self._ask("GET", path, params=params)[1])
+
+    def _ask(self, method: str, path: str, **sent: Any) -> tuple[int, Any]:
+        """Status and body. What the client's retries did not cure is one plain line."""
+        try:
+            resp = self.http.request(method, f"{self.base}{path}", **sent)
+            return resp.status_code, resp.json()
+        except RequestException as e:
+            status = None if e.response is None else e.response.status_code
+            if status in (401, 403):
+                raise SyncError(
+                    f"HubSpot refused the token (HTTP {status}): it is wrong, expired, or lacks the"
+                    f" right to read {path}"
+                ) from None
+            what = type(e).__name__ if status is None else f"HTTP {status}"
+            raise SyncError(
+                f"HubSpot gave no answer to {path} ({what}): sync again later"
+            ) from None
 
     def _search(self, object_type: str, body: dict[str, Any]) -> dict[str, Any]:
         wait = self._next_search - time.monotonic()
@@ -109,8 +122,7 @@ class HubSpot:
             time.sleep(wait)
         self._next_search = time.monotonic() + self.search_interval_s
         path = f"/crm/objects/{API_VERSION}/{object_type}/search"
-        resp = self.http.post(f"{self.base}{path}", json=body)
-        return dict(resp.json())
+        return dict(self._ask("POST", path, json=body)[1])
 
     def changed(self, object_type: str, lower_ms: int, upper_ms: int) -> Iterator[dict[str, Any]]:
         """Records with lower_ms <= last-modified < upper_ms, each once, as flat dicts.
@@ -184,8 +196,8 @@ class HubSpot:
         for start in range(0, len(deal_ids), self.association_batch):
             batch = deal_ids[start : start + self.association_batch]
             path = f"/crm/associations/{API_VERSION}/deals/contacts/batch/read"
-            resp = self.http.post(f"{self.base}{path}", json={"inputs": [{"id": i} for i in batch]})
-            out |= _association_links(batch, resp.status_code, resp.json())
+            sent = {"inputs": [{"id": i} for i in batch]}
+            out |= _association_links(batch, *self._ask("POST", path, json=sent))
         return out
 
     def owners(self) -> Iterator[dict[str, Any]]:

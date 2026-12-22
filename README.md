@@ -43,10 +43,13 @@ cap). Every file is checked as the server starts, but not its SQL: the sync chec
 data load. A wrong file stops the server with one line naming it, and makes the sync fail (exit 2)
 with the data already loaded and the old views in place; until a sync succeeds, `status` and a warning in
 every answer say so. **An edit in the folder needs a sync, then a restart of the server** (in Claude
-Desktop: quit and open it): the sync builds the views, the server reads the files as it starts. Until
-both are done every answer warns. One deployment per database: a sync of another folder replaces the
-views, and every answer of the first one then warns. `examples/demo/questions/stale_deals.*` is the worked
+Desktop: quit and open it): the sync builds the views, the server reads the files as it starts. A
+running server answers by the files it started with, with no word of an edit; once only one of the two is done, every
+answer warns, and `status` tells of an edit not synced. One deployment per database: a sync of another folder replaces the
+copy and the views, and the answers of the first one warn of it only if the two folders' files differ (not the `.env`):
+two copies of one folder with different source addresses need two databases. `examples/demo/questions/stale_deals.*` is the worked
 example; the format is described at the top of `src/seamjoin/questions.py`.
 
 The top-level `timezone` of `seamjoin.toml` (an IANA name, required, written before the first `[table]`; the demo uses `Europe/Kyiv`) is the business time zone: the server's
 database session uses it, so a day in a question is a day of that clock, daylight saving included.
+The optional `stale_after_hours` beside it makes every answer and `status` say when the data is older than that.

@@ -14,8 +14,8 @@ The engine, not the question file, adds to every answer "data as of" (over the q
 the earliest time of a sync that read the whole source) and a warning as its first field when a
 sync has started and not finished, the latest sync of any of the sources failed, was refused by
 its settings or could not rebuild the views or check the questions, the views were built from
-other files than the server started with, the last check found lost records, or the source
-returned an empty list (the state is kept by seamjoin.meta); the warning names the source when the
+other files than the server started with, the last check found lost records, the source
+returned an empty list, or the data is older than the deployment's `stale_after_hours` (the state is kept by seamjoin.meta); the warning names the source when the
 question has several. A source that has never finished a sync is a refusal.
 The tool `describe` lists the questions of the folder (name, the description's first paragraph,
 parameters with bounds, sources) and each source's data time and warning; a source that has never
@@ -38,7 +38,8 @@ import sys
 import time
 import unicodedata
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -48,7 +49,14 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field, create_model
 
-from seamjoin.config import ConfigError, add_env_file, folder, read_settings, timezone
+from seamjoin.config import (
+    ConfigError,
+    add_env_file,
+    folder,
+    read_settings,
+    stale_after,
+    timezone,
+)
 from seamjoin.meta import OWN, STARTED, VIEWS
 from seamjoin.questions import DESCRIBE, Column, Question, Source, fingerprint, load
 
@@ -153,6 +161,15 @@ FRESHNESS = (  # to_jsonb: a view from before it had `definitions` gives NULL, n
 )
 
 
+@dataclass(frozen=True)
+class Started:
+    """What the server read of the folder as it started, and every answer needs."""
+
+    zone: str
+    definitions: str  # the fingerprint of the files
+    stale: timedelta | None
+
+
 class Misconfigured(ToolError):
     """The question's own file is wrong; naming the file's fields shows no data."""
 
@@ -176,9 +193,8 @@ class QuestionServer(MCPServer):
 def build_server(deployment: Path) -> QuestionServer:
     """One tool per question of the deployment folder; ConfigError names the file that is wrong."""
     settings = read_settings(deployment)
-    zone = timezone(settings)
     questions = load(deployment, settings)
-    own = fingerprint(deployment, settings)
+    own = Started(timezone(settings), fingerprint(deployment, settings), stale_after(settings))
     if not questions:
         raise ConfigError(f"{deployment / 'questions'}: no question (<name>.sql and <name>.toml)")
     names = list(dict.fromkeys(s.name for q in questions for s in q.spec.sources))
@@ -190,7 +206,7 @@ def build_server(deployment: Path) -> QuestionServer:
     )
     annotations = ToolAnnotations(read_only_hint=True, open_world_hint=False)
     server.add_tool(
-        _describe_tool(questions, zone, own),
+        _describe_tool(questions, own),
         name=DESCRIBE,
         description="What seamjoin can answer (its questions, their parameters and sources) and how "
         "fresh each source is, with its warning. A question over several sources answers as of the "
@@ -201,7 +217,7 @@ def build_server(deployment: Path) -> QuestionServer:
     server.declared[DESCRIBE] = set()
     for q in questions:
         server.add_tool(
-            _tool(q, zone, own),
+            _tool(q, own),
             name=q.name,
             description=q.spec.description,
             annotations=annotations,
@@ -223,10 +239,9 @@ def _model(name: str, fields: list[Column]) -> type[BaseModel]:
     return create_model(name, **made)
 
 
-def _tool(q: Question, zone: str, own: str) -> Callable[..., Any]:
+def _tool(q: Question, own: Started) -> Callable[..., Any]:
     """The function the SDK registers: its signature and annotations are set here from the
-    file, so the SDK builds the input schema and validates (type, range) before any query.
-    `own`: the fingerprint of the files the server started with."""
+    file, so the SDK builds the input schema and validates (type, range) before any query."""
     row_model = _model(q.spec.output.item, list(q.spec.output.fields))
     by_name = {f.name: f for f in q.spec.output.fields}
     group_models = {g.name: _model(g.item, [*(by_name[b] for b in g.by),
@@ -259,7 +274,7 @@ def _tool(q: Question, zone: str, own: str) -> Callable[..., Any]:
         return _audited(
             q.name,
             args,
-            lambda: _answer(q, args, zone, own, answer_model, row_model, group_models),
+            lambda: _answer(q, args, own, answer_model, row_model, group_models),
             lambda a: len(getattr(a, q.spec.output.rows)),
         )
 
@@ -334,18 +349,16 @@ class Described(BaseModel):
     sources: list[DescribedSource]
 
 
-def _describe_tool(questions: list[Question], zone: str, own: str) -> Callable[[], Described]:
+def _describe_tool(questions: list[Question], own: Started) -> Callable[[], Described]:
     def describe() -> Described:
-        return _audited(
-            DESCRIBE, {}, lambda: _describe(questions, zone, own), lambda d: len(d.questions)
-        )
+        return _audited(DESCRIBE, {}, lambda: _describe(questions, own), lambda d: len(d.questions))
 
     return describe
 
 
-def _describe(questions: list[Question], zone: str, own: str) -> Described:
+def _describe(questions: list[Question], own: Started) -> Described:
     sources = {(s.source, s.object): s for q in questions for s in q.spec.sources}
-    conn = connect(zone)
+    conn = connect(own.zone)
     try:
         with conn.cursor() as cur:
             fresh = _fresh(cur, list(sources.values())) or {}
@@ -381,14 +394,13 @@ def _describe(questions: list[Question], zone: str, own: str) -> Described:
 def _answer(
     q: Question,
     args: dict[str, int],
-    zone: str,
-    own: str,
+    own: Started,
     answer_model: type[BaseModel],
     row_model: type[BaseModel],
     group_models: dict[str, type[BaseModel]],
 ) -> BaseModel:
     names = [f.name for f in q.spec.output.fields]
-    conn = connect(zone)
+    conn = connect(own.zone)
     try:
         with conn.cursor() as cur:
             fresh = _fresh(cur, q.spec.sources)
@@ -491,15 +503,24 @@ DIFFERENT = (
 )
 
 
+OLD = (
+    "The data is more than {hours} hours old, the limit set for this deployment: later changes may "
+    "be missing. Check that the sync still runs."
+)
+
+
 def _warnings(
-    sources: Sequence[Source], fresh: dict[tuple[str, str], tuple[Any, ...]], own: str
+    sources: Sequence[Source], fresh: dict[tuple[str, str], tuple[Any, ...]], own: Started
 ) -> str | None:
     views = fresh[VIEWS_KEY][3] if VIEWS_KEY in fresh else None
     unfinished = STARTED in (views, *(fresh[(s.source, s.object)][3] for s in sources))
     found = [UNFINISHED] if unfinished else []
     for s in sources:
-        _, lost, refused, error, built_from = fresh[(s.source, s.object)]
+        as_of, lost, refused, error, built_from = fresh[(s.source, s.object)]
         text = _warning(s, lost, refused, None if error == STARTED else error)
+        if own.stale and datetime.now(UTC) - as_of > own.stale:
+            old = OLD.format(hours=own.stale // timedelta(hours=1))
+            text = f"{text} {old}" if text else old
         if text:
             found.append(f"{_called([s])}: {text}" if len(sources) > 1 else text)
     if views and views != STARTED:
@@ -508,7 +529,7 @@ def _warnings(
             "rebuild the views or check the questions. The views are still those of an earlier sync, "
             "and changes after the data time may be missing."
         )
-    if built_from != own:  # the same in every row
+    if built_from != own.definitions:  # the same in every row
         found.append(DIFFERENT)
     return " ".join(found) or None
 

@@ -11,6 +11,7 @@ import tomllib
 import zoneinfo
 from collections.abc import Mapping, MutableMapping
 from dataclasses import dataclass, field
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 
@@ -23,6 +24,21 @@ NO_FOLDER = f"no deployment folder: pass --deployment <folder> or set {FOLDER}"
 
 class ConfigError(Exception):
     """A setting is missing or wrong; the message names it."""
+
+
+class SyncError(Exception):
+    """The sync cannot go on, or cannot trust what a source answered. The message says what and
+    where and never quotes a row; the command prints it as one line."""
+
+
+def read_text(path: Path) -> str:
+    """A file of the deployment folder."""
+    try:
+        return path.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        raise ConfigError(f"{path} is not UTF-8 text: save it as UTF-8") from None
+    except OSError:
+        raise ConfigError(f"cannot read {path}") from None
 
 
 @dataclass(frozen=True)
@@ -56,7 +72,7 @@ def add_env_file(env: MutableMapping[str, str]) -> None:
     path = folder(env) / ".env"
     if not path.is_file():
         return
-    for number, line in enumerate(path.read_text().splitlines(), 1):
+    for number, line in enumerate(read_text(path).splitlines(), 1):
         line = line.strip()
         if not line or line.startswith("#"):
             continue
@@ -101,6 +117,24 @@ def timezone(settings: dict[str, Any]) -> str:
     except (TypeError, LookupError, ValueError, OSError):  # not found, malformed, a directory
         raise ConfigError(f"seamjoin.toml: timezone {name!r} is not a known zone name") from None
     return name
+
+
+STALE_AFTER = "stale_after_hours"
+
+
+def stale_after(settings: dict[str, Any]) -> timedelta | None:
+    """The top-level `stale_after_hours` of seamjoin.toml: how old the data may be before every
+    answer and `status` say so. Optional; without it nothing tells that syncs stopped running."""
+    if any(isinstance(v, dict) and STALE_AFTER in v for v in settings.values()):
+        raise ConfigError(f"seamjoin.toml: write {STALE_AFTER} before the first [table]")
+    hours = settings.get(STALE_AFTER)
+    if hours is None:
+        return None
+    if type(hours) is not int or not 1 <= hours <= 8760:
+        raise ConfigError(
+            f"seamjoin.toml: {STALE_AFTER} {hours!r} must be a whole number of hours, 1 to 8760"
+        )
+    return timedelta(hours=hours)
 
 
 @dataclass(frozen=True)
@@ -155,13 +189,12 @@ def read_settings(deployment: Path) -> dict[str, Any]:
     """The folder's seamjoin.toml as read. The MCP server reads it too, and has no SEAMJOIN_DB_URL."""
     toml = deployment / "seamjoin.toml"
     try:
-        settings = tomllib.loads(toml.read_text())
-    except OSError:
-        raise ConfigError(f"cannot read {toml}") from None
+        settings = tomllib.loads(read_text(toml))
     except tomllib.TOMLDecodeError as e:
         raise ConfigError(f"{toml}: {e}") from None
     timezone(settings)
     phones(settings)
+    stale_after(settings)
     return settings
 
 

@@ -31,7 +31,7 @@ from typing import Any
 import psycopg2  # type: ignore[import-untyped]
 
 from seamjoin import questions
-from seamjoin.config import Config, ConfigError, Phones, phones, timezone
+from seamjoin.config import Config, ConfigError, Phones, phones, read_text, timezone
 from seamjoin.connectors import configured
 from seamjoin.meta import LATEST, ensure_schema
 from seamjoin.pgerrors import reason
@@ -49,7 +49,7 @@ def sql_texts(config: Config) -> dict[str, str]:
     """Name to SQL, in build order."""
     texts = {c.NAME: files(c).joinpath("core.sql").read_text() for c in configured(config.settings)}
     for path in sorted((config.deployment / "translate").glob("*.sql")):
-        texts[f"translate/{path.name}"] = path.read_text()
+        texts[f"translate/{path.name}"] = read_text(path)
     if (rules := phones(config.settings)) is not None:  # both sources are configured
         texts["match"] = match_sql(rules)
     for c in configured(config.settings):  # views over one source, for a deployment that has it
@@ -77,9 +77,22 @@ def match_sql(rules: Phones) -> str:
     )
 
 
+def digest_of(texts: dict[str, str]) -> str:
+    return hashlib.sha256("\0".join(f"{n}\0{t}" for n, t in texts.items()).encode()).hexdigest()
+
+
+def built(cur: Any, config: Config) -> bool:
+    """Whether the views in the database are those of the folder's files as they are now."""
+    cur.execute("SELECT to_regclass('meta.layers') IS NOT NULL")
+    if not cur.fetchone()[0]:
+        return False
+    cur.execute("SELECT sql_sha256 FROM meta.layers")
+    return bool(cur.fetchone() == (digest_of(sql_texts(config)),))
+
+
 def build(conn: Any, texts: dict[str, str]) -> bool:
     """Rebuild when the SQL changed; True if it did. The caller commits."""
-    digest = hashlib.sha256("\0".join(f"{n}\0{t}" for n, t in texts.items()).encode()).hexdigest()
+    digest = digest_of(texts)
     with conn.cursor() as cur:
         cur.execute("CREATE TABLE IF NOT EXISTS meta.layers (sql_sha256 text NOT NULL)")
         cur.execute("SELECT sql_sha256 FROM meta.layers")
