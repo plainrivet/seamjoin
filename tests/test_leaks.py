@@ -312,6 +312,38 @@ def bookings_url(login: str, password: str, database: str, port: int = PORT) -> 
     return f"postgresql://{login}:{password}@{HOST}:{port}/{database}"
 
 
+def everything_kept(tmp: Path) -> str:
+    """Every row of every table of the database, whoever made it, and every file of the loader."""
+    lines = written(tmp)
+    with closing(psycopg2.connect(ADMIN_URL)) as conn, conn.cursor() as cur:
+        cur.execute(
+            "SELECT schemaname, tablename FROM pg_tables"
+            " WHERE schemaname NOT IN ('pg_catalog', 'information_schema')"
+        )
+        for schema, name in cur.fetchall():
+            table = sql.Identifier(schema, name)
+            cur.execute(sql.SQL("SELECT t::text FROM {} t").format(table))
+            lines += [f"{schema}.{name}: {row}" for (row,) in cur.fetchall()]
+    return "\n".join(lines)
+
+
+def test_a_person_deleted_at_the_source_is_nowhere_after_the_next_sync(
+    ready: tuple[Config, Path, HubSpotState],
+) -> None:
+    config, tmp, state = ready
+    email = "gone-9c1e@example.org"
+    (contact, *_) = state.records["contacts"]
+    state.set_now(NOW - timedelta(hours=1))
+    state.update("contacts", contact, firstname="Gone-9c1e", email=email)
+    sync_at(config)
+    kept = everything_kept(tmp)
+    assert email in kept and "Gone-9c1e" in kept
+    state.delete("contacts", contact)
+    sync_at(config, hours=1)
+    kept = everything_kept(tmp)
+    assert [line[:60] for line in kept.splitlines() if "9c1e" in line.lower()] == []
+
+
 @pytest.mark.parametrize("refused_load", [False, True], ids=["", "with_a_refused_load"])
 def test_no_booking_canary_leaves_through_logs_errors_audit_or_answers(
     refused_load: bool,
