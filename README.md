@@ -16,6 +16,10 @@ and explains the answer. It does not write SQL, and the counts come from the dat
 - **Data:** the copy is kept in your Postgres. The company that runs Claude gets the fields your questions
   return. See [where your data goes](#where-your-data-goes) and [what this does not protect
   from](#what-it-does-not-protect-from).
+- **Checks:** each sync compares the ids and change times of HubSpot contacts and deals, and of the tables you
+  list, with the copy, and reports records it still lacks. The reason is an experiment with another tool: [My
+  sync finished without errors. Three records were
+  missing](https://seamjoin.plainrivet.com/lost-records).
 
 ## Try it
 
