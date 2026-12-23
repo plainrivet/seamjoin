@@ -106,6 +106,8 @@ Success is the line `roles seamjoin_sync and seamjoin_mcp ready`. The admin URL 
 schemas are created where you connect. Use a superuser; fewer rights were not tried. This command does not read
 `.env`.
 
+Your shell may keep the two commands above, with the passwords, in its history: delete them from it.
+
 > **Warning: one installation per Postgres server.** The role names are fixed and roles belong to the whole server.
 > Running this command again, for another database or another client on the same server, **changes the passwords of
 > the existing installation** and breaks it.
@@ -129,8 +131,10 @@ SEAMJOIN_HUBSPOT_TOKEN=<hubspot-key>
 SHOP_DB_URL=postgresql://shop_reader:<reader-password>@<client-host>:<client-port>/<client-database>
 ```
 
-If a database is on another computer, end its URL with `?sslmode=require`, or `verify-full` with its certificate: without
-it the connection may be left unencrypted, with no warning.
+If a database is on another computer, end its URL with
+`?sslmode=verify-full&sslrootcert=<full path of the CA certificate that signed the server's>`. `?sslmode=require` also
+encrypts, but does not check that the server is the right one. Without either the connection may be left unencrypted,
+with no warning.
 
 `seamjoin.toml`:
 
